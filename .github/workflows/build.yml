@@ -327,7 +327,21 @@ jobs:
             brew unlink openssl@1.1 || true
           fi
           find /usr/local/bin -maxdepth 1 -type l -lname '*openssl@1.1*' -print -delete
-          brew install nasm cmake ninja meson pkg-config autoconf automake libtool
+          #
+          # The same happens with whatever else the image already has in
+          # /usr/local/bin (python.org's idle3.15, run 51041147256), although
+          # every tool was installed and works. So an exit status of brew is a
+          # warning, and what decides is whether each tool runs.
+          # NO_INSTALL_UPGRADE: the image has a cmake; building the newest one
+          # from source took 23 minutes on Intel.
+          export HOMEBREW_NO_INSTALL_UPGRADE=1
+          brew install nasm cmake ninja meson pkg-config autoconf automake libtool ||
+            echo "::warning::brew install returned $?; checking the tools themselves"
+          hash -r
+          for t in nasm cmake ninja meson pkg-config autoreconf automake glibtoolize; do
+            v="$("$t" --version 2>&1)" || { echo "::error::$t does not run: $v"; exit 1; }
+            echo "$t: $(command -v "$t"): ${v%%$'\n'*}"
+          done
           # NOTE: these Homebrew tools are BUILD tools only -- nothing from
           # Homebrew is linked into the artefacts. Every shipped library is
           # built from the pinned source in versions.lock, and
