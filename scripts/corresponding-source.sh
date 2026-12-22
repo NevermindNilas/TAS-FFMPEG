@@ -125,7 +125,7 @@ log "staged $staged_count pinned components (derived from versions.lock)"
 
 # --- 3. The build system itself -------------------------------------------
 # "the scripts used to control compilation and installation".
-for p in versions.lock README.md LICENSE flags scripts docker .github docs tools; do
+for p in versions.lock README.md LICENSE patches flags scripts docker .github docs tools; do
   [ -e "$REPO_ROOT/$p" ] && cp -r "$REPO_ROOT/$p" "$STAGE/build/"
 done
 
@@ -144,7 +144,9 @@ This archive is the "complete corresponding source" referred to by the GPL
 notice in the binary archives (see licenses/LICENSING.md there).
 
   src/ffmpeg-$FFMPEG_VERSION.tar.xz
-        The unmodified upstream FFmpeg release tarball. We apply NO patches.
+        The unmodified upstream FFmpeg release tarball. The binaries are
+        built from it with the changes in build/patches/ applied on top;
+        build/patches/README.md lists them.
         tag    $FFMPEG_TAG
         commit $FFMPEG_COMMIT
         sha256 $FFMPEG_SHA256
@@ -154,7 +156,9 @@ notice in the binary archives (see licenses/LICENSING.md there).
   src/<dep>/
         Each third-party library at the exact commit it was built from.
         src/COMMITS.txt lists every name and commit hash.
-        None of them are patched either.
+        x264 and x265 are built with the changes in build/patches/x264/ and
+        build/patches/x265/ applied on top, and on Windows build-deps.sh edits
+        one header of libvpl; none of the others is patched.
 
   build/
         The complete build system: versions.lock (the pins), flags/ (the

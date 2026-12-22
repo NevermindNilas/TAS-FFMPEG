@@ -215,6 +215,7 @@ flags/
                                consumer reaches, with file:line evidence and
                                a platform selector. verify-output.sh asserts
                                every line against the BUILT BINARY.
+patches/                       our changes to FFmpeg, x264/ and x265/ (see its README)
 scripts/
   build.sh                     one-shot: fetch -> validate -> deps -> ffmpeg -> package
   fetch-sources.sh             fetch + SHA256/PGP/commit verification
@@ -335,9 +336,11 @@ platform selectors are what `verify-output.sh` enforces.
    changed.
 3. `./scripts/validate-flags.sh` — fails if a new FFmpeg renamed a
    *configure-time* component name.
-4. Open a PR. CI runs steps 2-3 on every PR touching `flags/`, `scripts/`,
-   `versions.lock` or `docker/`.
-5. Tag `vX.Y.Z` to publish. The first build then runs `verify-output.sh`,
+4. Open a PR. CI runs steps 2-3 on every PR touching `flags/`, `patches/`,
+   `scripts/`, `versions.lock` or `docker/`. That applies the FFmpeg patches;
+   those of x264 and x265 are only applied by a full build.
+5. Tag `vX.Y.Z` to publish (`vX.Y.Z-N` for another build of the same FFmpeg, such
+   as one with new patches: a published release is never replaced). The first build then runs `verify-output.sh`,
    which is where a renamed *CLI* component name surfaces — `validate-flags.sh`
    cannot see those, because the two namespaces are different (see
    [What `verify-output.sh` catches](#verify)).

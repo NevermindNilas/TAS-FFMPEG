@@ -1,0 +1,499 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tas-ffmpeg <tas-ffmpeg@localhost>
+Date: Mon, 21 Dec 2026 23:36:37 +0200
+Subject: [PATCH] avcodec: count and write Huffman coded bytes several at a
+ time
+
+For utvideo, magicyuv, huffyuv and ffvhuff. Same output.
+---
+ libavcodec/huffbytes.h   | 132 +++++++++++++++++++++++++++++++++++++++
+ libavcodec/huffyuvenc.c  |  41 ++++++++----
+ libavcodec/magicyuvenc.c |  65 ++++++-------------
+ libavcodec/utvideoenc.c  |  37 +++++------
+ 4 files changed, 193 insertions(+), 82 deletions(-)
+ create mode 100644 libavcodec/huffbytes.h
+
+diff --git a/libavcodec/huffbytes.h b/libavcodec/huffbytes.h
+new file mode 100644
+index 0000000..3261278
+--- /dev/null
++++ b/libavcodec/huffbytes.h
+@@ -0,0 +1,132 @@
++/*
++ * Counting and Huffman coding of bytes for lossless encoders
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#ifndef AVCODEC_HUFFBYTES_H
++#define AVCODEC_HUFFBYTES_H
++
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++#include "libavutil/attributes.h"
++#include "libavutil/intreadwrite.h"
++#include "libavutil/macros.h"
++
++#include "put_bits.h"
++
++/**
++ * Add the number of times each value is in src[0..size-1] to counts.
++ *
++ * Residuals repeat a lot, and counting in one table makes every increment
++ * wait for the last one of the same value. Four tables take turns.
++ */
++av_unused static void count_bytes(const uint8_t *src, size_t size, uint64_t counts[256])
++{
++    uint32_t t[4][256];
++
++    while (size >= 8) {
++        size_t n = FFMIN(size, (size_t)1 << 30) & ~(size_t)7;
++
++        memset(t, 0, sizeof(t));
++        for (size_t i = 0; i < n; i += 8) {
++            uint64_t v = AV_RN64(src + i);
++            t[0][v       & 255]++;
++            t[1][v >>  8 & 255]++;
++            t[2][v >> 16 & 255]++;
++            t[3][v >> 24 & 255]++;
++            t[0][v >> 32 & 255]++;
++            t[1][v >> 40 & 255]++;
++            t[2][v >> 48 & 255]++;
++            t[3][v >> 56      ]++;
++        }
++        for (int i = 0; i < 256; i++)
++            counts[i] += (uint64_t)t[0][i] + t[1][i] + t[2][i] + t[3][i];
++        src  += n;
++        size -= n;
++    }
++    while (size--)
++        counts[*src++]++;
++}
++
++typedef struct HuffByte {
++    uint32_t code;
++    uint32_t len;
++} HuffByte;
++
++/**
++ * put_bits(pb, tab[x].len, tab[x].code) for every byte x of src.
++ *
++ * @param max_len the longest code in tab, at most 31
++ */
++av_unused static void put_huff_bytes(PutBitContext *pb, const uint8_t *src, size_t size,
++                                     const HuffByte tab[256], int max_len)
++{
++    size_t i = 0;
++
++#if BUF_BITS == 64
++    /* Four codes at a time, or twice two when they need more than 56 bits,
++     * stored without asking how many bytes they fill: what does not fill a
++     * byte is stored again in front of the next ones. */
++    if (max_len <= 28 && pb->buf_end - pb->buf_ptr >= 16) {
++        uint8_t *p      = pb->buf_ptr;
++        uint64_t buf    = 0; /* the bits after p, from the top */
++        unsigned used   = BUF_BITS - pb->bit_left;
++
++        if (used) {
++            buf = pb->bit_buf << pb->bit_left;
++            AV_WB64(p, buf);
++            p    += used >> 3;
++            buf <<= used & 0x38;
++            used &= 7;
++        }
++#define STORE(v, n) do {                                    \
++            /* two shifts, as n can be 0 */                 \
++            buf |= (v) << (63 - (n)) << 1 >> used;          \
++            AV_WB64(p, buf);                                \
++            used += (n);                                    \
++            p    += used >> 3;                              \
++            buf <<= used & 0x38;                            \
++            used &= 7;                                      \
++        } while (0)
++        for (; i + 4 <= size && pb->buf_end - p >= 16; i += 4) {
++            const HuffByte *a = &tab[src[i    ]], *b = &tab[src[i + 1]];
++            const HuffByte *c = &tab[src[i + 2]], *d = &tab[src[i + 3]];
++            const uint64_t ab = (uint64_t)a->code << b->len | b->code;
++            const uint64_t cd = (uint64_t)c->code << d->len | d->code;
++            const unsigned m  = a->len + b->len, n = c->len + d->len;
++
++            if (m + n <= 56) {
++                STORE(ab << n | cd, m + n);
++            } else {
++                STORE(ab, m);
++                STORE(cd, n);
++            }
++        }
++#undef STORE
++        pb->buf_ptr  = p;
++        pb->bit_left = BUF_BITS - used;
++        pb->bit_buf  = used ? buf >> (BUF_BITS - used) : 0;
++    }
++#endif
++    for (; i < size; i++)
++        put_bits(pb, tab[src[i]].len, tab[src[i]].code);
++}
++
++#endif /* AVCODEC_HUFFBYTES_H */
+diff --git a/libavcodec/huffyuvenc.c b/libavcodec/huffyuvenc.c
+index 9aec2cc..8575e94 100644
+--- a/libavcodec/huffyuvenc.c
++++ b/libavcodec/huffyuvenc.c
+@@ -444,6 +444,31 @@ static av_cold int encode_init(AVCodecContext *avctx)
+ 
+     return 0;
+ }
++/* Codes have up to 31 bits. */
++static av_always_inline void put_2_codes(HYuvEncContext *s, int p0, int v0, int p1, int v1)
++{
++    const int l1 = s->len[p1][v1];
++
++    put_bits63(&s->pb, s->len[p0][v0] + l1,
++               (uint64_t)s->bits[p0][v0] << l1 | s->bits[p1][v1]);
++}
++
++static av_always_inline void put_4_codes(HYuvEncContext *s, int p0, int v0, int p1, int v1,
++                                         int p2, int v2, int p3, int v3)
++{
++    const int l1 = s->len[p1][v1], l3 = s->len[p3][v3];
++    const int n0 = s->len[p0][v0] + l1, n1 = s->len[p2][v2] + l3;
++    const uint64_t c0 = (uint64_t)s->bits[p0][v0] << l1 | s->bits[p1][v1];
++    const uint64_t c1 = (uint64_t)s->bits[p2][v2] << l3 | s->bits[p3][v3];
++
++    if (n0 + n1 <= 63) {
++        put_bits63(&s->pb, n0 + n1, c0 << n1 | c1);
++    } else {
++        put_bits63(&s->pb, n0, c0);
++        put_bits63(&s->pb, n1, c1);
++    }
++}
++
+ static int encode_422_bitstream(HYuvEncContext *s, int offset, int count)
+ {
+     int i;
+@@ -479,21 +504,15 @@ static int encode_422_bitstream(HYuvEncContext *s, int offset, int count)
+         for (i = 0; i < count; i++) {
+             LOAD4;
+             s->stats[0][y0]++;
+-            put_bits(&s->pb, s->len[0][y0], s->bits[0][y0]);
+             s->stats[1][u0]++;
+-            put_bits(&s->pb, s->len[1][u0], s->bits[1][u0]);
+             s->stats[0][y1]++;
+-            put_bits(&s->pb, s->len[0][y1], s->bits[0][y1]);
+             s->stats[2][v0]++;
+-            put_bits(&s->pb, s->len[2][v0], s->bits[2][v0]);
++            put_4_codes(s, 0, y0, 1, u0, 0, y1, 2, v0);
+         }
+     } else {
+         for(i = 0; i < count; i++) {
+             LOAD4;
+-            put_bits(&s->pb, s->len[0][y0], s->bits[0][y0]);
+-            put_bits(&s->pb, s->len[1][u0], s->bits[1][u0]);
+-            put_bits(&s->pb, s->len[0][y1], s->bits[0][y1]);
+-            put_bits(&s->pb, s->len[2][v0], s->bits[2][v0]);
++            put_4_codes(s, 0, y0, 1, u0, 0, y1, 2, v0);
+         }
+     }
+     return 0;
+@@ -540,8 +559,7 @@ static int encode_plane_bitstream(HYuvEncContext *s, int width, int plane)
+             s->stats[plane][y0>>2]++;\
+             s->stats[plane][y1>>2]++;
+ #define WRITE2\
+-            put_bits(&s->pb, s->len[plane][y0], s->bits[plane][y0]);\
+-            put_bits(&s->pb, s->len[plane][y1], s->bits[plane][y1]);
++            put_2_codes(s, plane, y0, plane, y1);
+ #define WRITE2_16\
+             put_bits(&s->pb, s->len[plane][y0>>2], s->bits[plane][y0>>2]);\
+             put_bits(&s->pb, 2, y0&3);\
+@@ -617,8 +635,7 @@ static int encode_gray_bitstream(HYuvEncContext *s, int count)
+             s->stats[0][y0]++;\
+             s->stats[0][y1]++;
+ #define WRITE2\
+-            put_bits(&s->pb, s->len[0][y0], s->bits[0][y0]);\
+-            put_bits(&s->pb, s->len[0][y1], s->bits[0][y1]);
++            put_2_codes(s, 0, y0, 0, y1);
+ 
+     count /= 2;
+ 
+diff --git a/libavcodec/magicyuvenc.c b/libavcodec/magicyuvenc.c
+index 80a5463..68ee6bd 100644
+--- a/libavcodec/magicyuvenc.c
++++ b/libavcodec/magicyuvenc.c
+@@ -33,6 +33,7 @@
+ #include "codec_internal.h"
+ #include "encode.h"
+ #include "put_bits.h"
++#include "huffbytes.h"
+ #include "lossless_videoencdsp.h"
+ 
+ #define MAGICYUV_EXTRADATA_SIZE 32
+@@ -43,11 +44,6 @@ typedef enum Prediction {
+     MEDIAN,
+ } Prediction;
+ 
+-typedef struct HuffEntry {
+-    uint8_t  len;
+-    uint32_t code;
+-} HuffEntry;
+-
+ typedef struct PTable {
+     int     value;  ///< input value
+     int64_t prob;   ///< number of occurrences of this value in input
+@@ -61,7 +57,7 @@ typedef struct Slice {
+     unsigned size;
+     uint8_t *slice;
+     uint8_t *dst;
+-    int64_t counts[256];
++    uint64_t counts[256];
+ } Slice;
+ 
+ typedef struct MagicYUVContext {
+@@ -76,7 +72,7 @@ typedef struct MagicYUVContext {
+     int                  vshift[4];
+     uint8_t             *decorrelate_buf[2];
+     Slice               *slices;
+-    HuffEntry            he[4][256];
++    HuffByte            he[4][256];
+     LLVidEncDSPContext   llvidencdsp;
+     void (*predict)(struct MagicYUVContext *s, const uint8_t *src, uint8_t *dst,
+                     ptrdiff_t stride, int width, int height);
+@@ -87,20 +83,12 @@ static void left_predict(MagicYUVContext *s,
+                          int width, int height)
+ {
+     uint8_t prev = 0;
+-    int i, j;
++    int j;
+ 
+-    for (i = 0; i < width; i++) {
+-        dst[i] = src[i] - prev;
+-        prev   = src[i];
+-    }
+-    dst += width;
+-    src += stride;
+-    for (j = 1; j < height; j++) {
+-        prev = src[-stride];
+-        for (i = 0; i < width; i++) {
+-            dst[i] = src[i] - prev;
+-            prev   = src[i];
+-        }
++    for (j = 0; j < height; j++) {
++        dst[0] = src[0] - prev;
++        s->llvidencdsp.diff_bytes(dst + 1, src + 1, src, width - 1);
++        prev = src[0];
+         dst += width;
+         src += stride;
+     }
+@@ -272,7 +260,7 @@ static av_cold int magy_encode_init(AVCodecContext *avctx)
+     return 0;
+ }
+ 
+-static void calculate_codes(HuffEntry *he, uint16_t codes_count[33])
++static void calculate_codes(HuffByte *he, uint16_t codes_count[33])
+ {
+     for (unsigned i = 32, nb_codes = 0; i > 0; i--) {
+         uint16_t curr = codes_count[i];   // # of leafs of length i
+@@ -286,16 +274,6 @@ static void calculate_codes(HuffEntry *he, uint16_t codes_count[33])
+     }
+ }
+ 
+-static void count_usage(const uint8_t *src, int width,
+-                        int height, int64_t *counts)
+-{
+-    for (int j = 0; j < height; j++) {
+-        for (int i = 0; i < width; i++)
+-            counts[src[i]]++;
+-        src += width;
+-    }
+-}
+-
+ typedef struct PackageMergerList {
+     int nitems;             ///< number of items in the list and probability      ex. 4
+     int item_idx[515];      ///< index range for each item in items                   0, 2, 5, 9, 13
+@@ -310,7 +288,7 @@ static int compare_by_prob(const void *a, const void *b)
+     return a2->prob - b2->prob;
+ }
+ 
+-static void magy_huffman_compute_bits(PTable *prob_table, HuffEntry *distincts,
++static void magy_huffman_compute_bits(PTable *prob_table, HuffByte *distincts,
+                                       uint16_t codes_counts[33],
+                                       int size, int max_length)
+ {
+@@ -377,17 +355,17 @@ static int count_plane_slice(AVCodecContext *avctx, int n, int plane)
+     MagicYUVContext *s = avctx->priv_data;
+     Slice *sl = &s->slices[n * s->planes + plane];
+     const uint8_t *dst = sl->slice;
+-    int64_t *counts = sl->counts;
++    uint64_t *counts = sl->counts;
+ 
+     memset(counts, 0, sizeof(sl->counts));
+ 
+-    count_usage(dst, sl->width, sl->height, counts);
++    count_bytes(dst, (size_t)sl->width * sl->height, counts);
+ 
+     return 0;
+ }
+ 
+ static void generate_codes(AVCodecContext *avctx,
+-                           HuffEntry *he, int plane)
++                           HuffByte *he, int plane)
+ {
+     MagicYUVContext *s = avctx->priv_data;
+     PTable counts[256];
+@@ -400,7 +378,7 @@ static void generate_codes(AVCodecContext *avctx,
+ 
+     for (int n = 0; n < s->nb_slices; n++) {
+         Slice *sl = &s->slices[n * s->planes + plane];
+-        int64_t *slice_counts = sl->counts;
++        uint64_t *slice_counts = sl->counts;
+ 
+         for (int i = 0; i < 256; i++)
+             counts[i].prob += slice_counts[i];
+@@ -411,7 +389,7 @@ static void generate_codes(AVCodecContext *avctx,
+     calculate_codes(he, codes_counts);
+ }
+ 
+-static void output_codes(PutByteContext *pb, const HuffEntry he[256])
++static void output_codes(PutByteContext *pb, const HuffByte he[256])
+ {
+     for (int i = 0; i < 256; i++) {
+         // The seven low bits are len; the top bit means the run of
+@@ -432,7 +410,7 @@ static void encode_plane_slice_raw(const uint8_t *src, uint8_t *dst,
+ }
+ 
+ static void encode_plane_slice(const uint8_t *src, uint8_t *dst, unsigned dst_size,
+-                               int width, int height, HuffEntry *he, int prediction)
++                               int width, int height, HuffByte *he, int prediction)
+ {
+     PutBitContext pb;
+ 
+@@ -441,15 +419,8 @@ static void encode_plane_slice(const uint8_t *src, uint8_t *dst, unsigned dst_si
+     put_bits(&pb, 8, 0);
+     put_bits(&pb, 8, prediction);
+ 
+-    for (int j = 0; j < height; j++) {
+-        for (int i = 0; i < width; i++) {
+-            const int idx = src[i];
+-            const int len = he[idx].len;
+-            put_bits(&pb, len, he[idx].code);
+-        }
+-
+-        src += width;
+-    }
++    /* generate_codes() makes codes of up to 12 bits */
++    put_huff_bytes(&pb, src, (size_t)width * height, he, 12);
+ 
+     flush_put_bits(&pb);
+     av_assert1(put_bytes_left(&pb, 0) <= 3);
+diff --git a/libavcodec/utvideoenc.c b/libavcodec/utvideoenc.c
+index 7cefca7..152b479 100644
+--- a/libavcodec/utvideoenc.c
++++ b/libavcodec/utvideoenc.c
+@@ -38,6 +38,7 @@
+ #include "lossless_videoencdsp.h"
+ #include "put_bits.h"
+ #include "utvideo.h"
++#include "huffbytes.h"
+ #include "huffman.h"
+ 
+ typedef struct UtvideoContext {
+@@ -326,19 +327,6 @@ static void median_predict(UtvideoContext *c, const uint8_t *src, uint8_t *dst,
+ }
+ 
+ /* Count the usage of values in a plane */
+-static void count_usage(uint8_t *src, int width,
+-                        int height, uint64_t *counts)
+-{
+-    int i, j;
+-
+-    for (j = 0; j < height; j++) {
+-        for (i = 0; i < width; i++) {
+-            counts[src[i]]++;
+-        }
+-        src += width;
+-    }
+-}
+-
+ /* Calculate the actual huffman codes from the code lengths */
+ static void calculate_codes(HuffEntry *he)
+ {
+@@ -362,21 +350,16 @@ static void calculate_codes(HuffEntry *he)
+ 
+ /* Write huffman bit codes to a memory block */
+ static int write_huff_codes(uint8_t *src, uint8_t *dst, int dst_size,
+-                            int width, int height, HuffEntry *he)
++                            int width, int height,
++                            const HuffByte *codes, int max_len)
+ {
+     PutBitContext pb;
+-    int i, j;
+     int count;
+ 
+     init_put_bits(&pb, dst, dst_size);
+ 
+     /* Write the codes */
+-    for (j = 0; j < height; j++) {
+-        for (i = 0; i < width; i++)
+-            put_bits(&pb, he[src[i]].len, he[src[i]].code);
+-
+-        src += width;
+-    }
++    put_huff_bytes(&pb, src, (size_t)width * height, codes, max_len);
+ 
+     /* Pad output to a 32-bit boundary */
+     count = put_bits_count(&pb) & 0x1F;
+@@ -400,6 +383,8 @@ static int encode_plane(AVCodecContext *avctx, const uint8_t *src,
+     uint64_t counts[256]     = { 0 };
+ 
+     HuffEntry he[256];
++    HuffByte codes[256];
++    int max_len = 0;
+ 
+     uint32_t offset = 0, slice_len = 0;
+     const int cmask = ~(!plane_no && avctx->pix_fmt == AV_PIX_FMT_YUV420P);
+@@ -440,7 +425,7 @@ static int encode_plane(AVCodecContext *avctx, const uint8_t *src,
+     }
+ 
+     /* Count the usage of values */
+-    count_usage(dst, width, height, counts);
++    count_bytes(dst, (size_t)width * height, counts);
+ 
+     /* Check for a special case where only one symbol was used */
+     for (symbol = 0; symbol < 256; symbol++) {
+@@ -488,6 +473,12 @@ static int encode_plane(AVCodecContext *avctx, const uint8_t *src,
+ 
+     /* Calculate the huffman codes themselves */
+     calculate_codes(he);
++    for (i = 0; i < 256; i++) {
++        /* values that do not occur have no code: length 255 */
++        codes[i] = (HuffByte) { he[i].code, he[i].len };
++        if (counts[i])
++            max_len = FFMAX(max_len, he[i].len);
++    }
+ 
+     send = 0;
+     for (i = 0; i < c->slices; i++) {
+@@ -500,7 +491,7 @@ static int encode_plane(AVCodecContext *avctx, const uint8_t *src,
+          */
+         offset += write_huff_codes(dst + sstart * width, c->slice_bits,
+                                    width * height + 4, width,
+-                                   send - sstart, he);
++                                   send - sstart, codes, max_len);
+ 
+         slice_len = offset - slice_len;
+ 

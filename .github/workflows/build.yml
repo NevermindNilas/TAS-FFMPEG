@@ -13,7 +13,7 @@ on:
   push:
     tags: ['v*']
   pull_request:
-    paths: ['flags/**', 'scripts/**', 'versions.lock', 'docker/**', '.github/**']
+    paths: ['flags/**', 'patches/**', 'scripts/**', 'versions.lock', 'docker/**', '.github/**']
   workflow_dispatch:
     inputs:
       release:

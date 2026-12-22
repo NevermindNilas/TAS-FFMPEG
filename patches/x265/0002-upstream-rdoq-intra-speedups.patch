@@ -1,0 +1,1948 @@
+x265: RDOQ and intra speedups from upstream, backported to 4.2, same bitstream
+
+Commits of https://github.com/Multicorewareinc/x265 (GPL-2.0-or-later), by their
+authors, rebased onto 0001 on 2026-12-22. Drop this patch when X265_TAG
+contains them:
+
+  95852181b12a 2026-09-01 yuygfgg: x86: Optimize 10-bit 8x8 SAD primitives
+  2d295b00e6e9 2026-09-01 yuygfgg: rdoq: Cache invariant coding parameters
+  687f864b5cd4 2026-09-01 yuygfgg: rdoq: Skip context setup after last coefficient
+  ee55afb9579a 2026-09-01 yuygfgg: rdoq: Reuse uncoded coefficient cost
+  f0dcb72f1099 2026-09-01 yuygfgg: rdoq: Remove redundant coefficient group cost store
+  032bec2fbfbd 2026-09-01 yuygfgg: rdoq: Skip coefficient setup for empty groups
+  65de4a63fdd4 2026-09-02 yuygfgg: rdoq: Batch uncoded coefficient cost setup
+  543aaeaacff3 2026-09-02 yuygfgg: rdoq: Mark batch cost inputs const
+  02e5b2ca6f89 2026-09-06 yuygfgg: rdoq: Bound coefficient scans by the last nonzero position
+  690ec72c63e6 2026-09-06 yuygfgg: rdoq: Reuse source transforms across prediction candidates
+  5cbb5c7ffc73 2026-09-06 yuygfgg: x86: Count scan coefficients from existing flags
+  b9b2a1b75be3 2026-09-06 yuygfgg: rdoq: Accumulate batch costs locally
+  2190b15c2856 2026-09-06 yuygfgg: x86: Add AVX2 batch psy-RDOQ costs
+  985f303f0868 2026-09-06 yuygfgg: x86: Simplify AVX-512 RDOQ quantization
+  03b3efe2b0a8 2026-09-06 yuygfgg: rdoq: Retain source transforms for each block size
+  87ff44a5b8fb 2026-09-01 yuygfgg: intra: Reuse per-PU candidate data
+  28a3c6666f0a 2026-09-02 yuygfgg: intra: Reuse best full-TU result
+  1f251e4c6491 2026-09-04 Luis Horna Carranza: Remove redundant memcpy
+  048946599507 2026-10-08 xiujunwang: Reuse local RDOQ rate costs and entropy flags
+  67472ff7f57e 2026-10-21 xiujunwang: search: skip redundant AMVP bit-cost comparisons
+  1ad9ab6da1ce 2026-12-08 xiujunwang: intra: reuse transform-skip candidate results
+  6436f67fa747 2026-12-08 xiujunwang: search: reuse inter prediction distortion
+  308e3dae3758 2026-12-08 xiujunwang: search: skip unused loaded MVP selection
+
+One change of ours: no reuse of an intra result while noise reduction is on
+(search.cpp, bBestFullResult). Upstream reuses it there, which changes the output.
+
+diff --git a/source/common/dct.cpp b/source/common/dct.cpp
+index 932dc7d..94e5546 100644
+--- a/source/common/dct.cpp
++++ b/source/common/dct.cpp
+@@ -1070,6 +1070,46 @@ static void psyRdoQuant_c_2(int16_t *m_resiDctCoeff, int16_t *m_fencDctCoeff, in
+ 	}
+ }
+ 
++template<int log2TrSize>
++static void nonPsyRdoQuantAll_c(const int16_t *resiDctCoeff, int64_t *costUncoded, int64_t *totalUncodedCost, int64_t *totalRdCost)
++{
++    const int transformShift = MAX_TR_DYNAMIC_RANGE - X265_DEPTH - log2TrSize;
++    const int scaleBits = SCALE_BITS - 2 * transformShift;
++    const int numCoeff = 1 << (2 * log2TrSize);
++
++    int64_t totalCost = 0;
++    for (int blkPos = 0; blkPos < numCoeff; blkPos++)
++    {
++        int64_t signCoef = resiDctCoeff[blkPos];
++        costUncoded[blkPos] = static_cast<int64_t>((double)((signCoef * signCoef) << scaleBits));
++        totalCost += costUncoded[blkPos];
++    }
++    *totalUncodedCost += totalCost;
++    *totalRdCost += totalCost;
++}
++
++template<int log2TrSize>
++static void psyRdoQuantAll_c(const int16_t *resiDctCoeff, const int16_t *fencDctCoeff, int64_t *costUncoded, int64_t *totalUncodedCost, int64_t *totalRdCost, const int64_t *psyScale)
++{
++    const int transformShift = MAX_TR_DYNAMIC_RANGE - X265_DEPTH - log2TrSize;
++    const int scaleBits = SCALE_BITS - 2 * transformShift;
++    const int psyShift = X265_MAX(0, 2 * transformShift + 1);
++    const int numCoeff = 1 << (2 * log2TrSize);
++
++    const int64_t scale = *psyScale;
++    int64_t totalCost = 0;
++    for (int blkPos = 0; blkPos < numCoeff; blkPos++)
++    {
++        int64_t signCoef = resiDctCoeff[blkPos];
++        int64_t predictedCoef = fencDctCoeff[blkPos] - signCoef;
++        costUncoded[blkPos] = static_cast<int64_t>((double)((signCoef * signCoef) << scaleBits));
++        costUncoded[blkPos] -= static_cast<int64_t>((double)((scale * predictedCoef) >> psyShift));
++        totalCost += costUncoded[blkPos];
++    }
++    *totalUncodedCost += totalCost;
++    *totalRdCost += totalCost;
++}
++
+ namespace X265_NS {
+ // x265 private namespace
+ void setupDCTPrimitives_c(EncoderPrimitives& p)
+@@ -1086,6 +1126,14 @@ void setupDCTPrimitives_c(EncoderPrimitives& p)
+     p.cu[BLOCK_8x8].psyRdoQuant = psyRdoQuant_c<3>;
+     p.cu[BLOCK_16x16].psyRdoQuant = psyRdoQuant_c<4>;
+     p.cu[BLOCK_32x32].psyRdoQuant = psyRdoQuant_c<5>;
++    p.cu[BLOCK_4x4].nonPsyRdoQuantAll = nonPsyRdoQuantAll_c<2>;
++    p.cu[BLOCK_8x8].nonPsyRdoQuantAll = nonPsyRdoQuantAll_c<3>;
++    p.cu[BLOCK_16x16].nonPsyRdoQuantAll = nonPsyRdoQuantAll_c<4>;
++    p.cu[BLOCK_32x32].nonPsyRdoQuantAll = nonPsyRdoQuantAll_c<5>;
++    p.cu[BLOCK_4x4].psyRdoQuantAll = psyRdoQuantAll_c<2>;
++    p.cu[BLOCK_8x8].psyRdoQuantAll = psyRdoQuantAll_c<3>;
++    p.cu[BLOCK_16x16].psyRdoQuantAll = psyRdoQuantAll_c<4>;
++    p.cu[BLOCK_32x32].psyRdoQuantAll = psyRdoQuantAll_c<5>;
+     p.dst4x4 = dst4_c;
+     p.cu[BLOCK_4x4].dct   = dct4_c;
+     p.cu[BLOCK_8x8].dct   = dct8_c;
+diff --git a/source/common/primitives.h b/source/common/primitives.h
+index a857a7b..ac0c4cb 100644
+--- a/source/common/primitives.h
++++ b/source/common/primitives.h
+@@ -236,6 +236,8 @@ typedef void (*psyEnergy_t)(const pixel* src, intptr_t stride, int32_t* energy,
+ typedef void(*psyRdoQuant_t)(int16_t *m_resiDctCoeff, int16_t *m_fencDctCoeff, int64_t *costUncoded, int64_t *totalUncodedCost, int64_t *totalRdCost, int64_t *psyScale, uint32_t blkPos);
+ typedef void(*psyRdoQuant_t1)(int16_t *m_resiDctCoeff, int64_t *costUncoded, int64_t *totalUncodedCost, int64_t *totalRdCost,uint32_t blkPos);
+ typedef void(*psyRdoQuant_t2)(int16_t *m_resiDctCoeff, int16_t *m_fencDctCoeff, int64_t *costUncoded, int64_t *totalUncodedCost, int64_t *totalRdCost, int64_t *psyScale, uint32_t blkPos);
++typedef void(*nonPsyRdoQuantAll_t)(const int16_t *m_resiDctCoeff, int64_t *costUncoded, int64_t *totalUncodedCost, int64_t *totalRdCost);
++typedef void(*psyRdoQuantAll_t)(const int16_t *m_resiDctCoeff, const int16_t *m_fencDctCoeff, int64_t *costUncoded, int64_t *totalUncodedCost, int64_t *totalRdCost, const int64_t *psyScale);
+ typedef void(*ssimDistortion_t)(const pixel *fenc, uint32_t fStride, const pixel *recon,  intptr_t rstride, uint64_t *ssBlock, int shift, uint64_t *ac_k);
+ typedef void(*normFactor_t)(const pixel *src, uint32_t blockSize, int shift, uint64_t *z_k);
+ /* SubSampling Luma */
+@@ -314,8 +316,10 @@ struct EncoderPrimitives
+         intra_pred_t    intra_pred[NUM_INTRA_MODE];
+         nonPsyRdoQuant_t nonPsyRdoQuant;
+         psyRdoQuant_t    psyRdoQuant;
+-		psyRdoQuant_t1   psyRdoQuant_1p;
+-		psyRdoQuant_t2   psyRdoQuant_2p;
++        psyRdoQuant_t1   psyRdoQuant_1p;
++        psyRdoQuant_t2   psyRdoQuant_2p;
++        nonPsyRdoQuantAll_t nonPsyRdoQuantAll;
++        psyRdoQuantAll_t psyRdoQuantAll;
+         ssimDistortion_t ssimDist;
+         normFactor_t     normFact;
+     }
+diff --git a/source/common/quant.cpp b/source/common/quant.cpp
+index 61bdd0c..a0199ae 100644
+--- a/source/common/quant.cpp
++++ b/source/common/quant.cpp
+@@ -46,12 +46,7 @@ struct coeffGroupRDStats
+     int64_t sigCost0;          /* cost of signaling sig coeff bit of coeff 0 */
+ };
+ 
+-inline int fastMin(int x, int y)
+-{
+-    return y + ((x - y) & ((x - y) >> (sizeof(int) * CHAR_BIT - 1))); // min(x, y)
+-}
+-
+-inline int getICRate(uint32_t absLevel, int32_t diffLevel, const int* greaterOneBits, const int* levelAbsBits, const uint32_t absGoRice, const uint32_t maxVlc, const uint32_t c1c2Rate)
++inline int getICRate(uint32_t absLevel, int32_t diffLevel, const int* greaterOneBits, int levelAbsBits, const uint32_t absGoRice, const uint32_t maxVlc, const uint32_t c1c2Rate)
+ {
+     X265_CHECK(absGoRice <= 4, "absGoRice check failure\n");
+     if (!absLevel)
+@@ -59,18 +54,14 @@ inline int getICRate(uint32_t absLevel, int32_t diffLevel, const int* greaterOne
+         X265_CHECK(diffLevel < 0, "diffLevel check failure\n");
+         return 0;
+     }
+-    int rate = 0;
+-
+     if (diffLevel < 0)
+     {
+         X265_CHECK(absLevel <= 2, "absLevel check failure\n");
+-        rate += greaterOneBits[(absLevel == 2)];
+-
+-        if (absLevel == 2)
+-            rate += levelAbsBits[0];
++        return absLevel == 2 ? greaterOneBits[1] + levelAbsBits : greaterOneBits[0];
+     }
+     else
+     {
++        int rate = 0;
+         uint32_t symbol = diffLevel;
+         bool expGolomb = (symbol > maxVlc);
+ 
+@@ -86,17 +77,17 @@ inline int getICRate(uint32_t absLevel, int32_t diffLevel, const int* greaterOne
+             rate += egs << 15;
+ 
+             // NOTE: in here, expGolomb=true means (symbol >= maxVlc + 1)
+-            X265_CHECK(fastMin(symbol, (maxVlc + 1)) == (int)maxVlc + 1, "min check failure\n");
++            X265_CHECK(X265_MIN(symbol, (maxVlc + 1)) == (int)maxVlc + 1, "min check failure\n");
+             symbol = maxVlc + 1;
+         }
+ 
+         uint32_t prefLen = (symbol >> absGoRice) + 1;
+-        uint32_t numBins = fastMin(prefLen + absGoRice, 8 /* g_goRicePrefixLen[absGoRice] + absGoRice */);
++        uint32_t numBins = X265_MIN(prefLen + absGoRice, 8 /* g_goRicePrefixLen[absGoRice] + absGoRice */);
+ 
+         rate += numBins << 15;
+         rate += c1c2Rate;
++        return rate;
+     }
+-    return rate;
+ }
+ 
+ #if CHECKED_BUILD || _DEBUG
+@@ -127,7 +118,7 @@ inline int getICRateLessVlc(uint32_t absLevel, int32_t diffLevel, const uint32_t
+ 
+     uint32_t symbol = diffLevel;
+     uint32_t prefLen = (symbol >> absGoRice) + 1;
+-    uint32_t numBins = fastMin(prefLen + absGoRice, 8 /* g_goRicePrefixLen[absGoRice] + absGoRice */);
++    uint32_t numBins = X265_MIN(prefLen + absGoRice, 8 /* g_goRicePrefixLen[absGoRice] + absGoRice */);
+ 
+     rate = numBins << 15;
+ 
+@@ -135,7 +126,7 @@ inline int getICRateLessVlc(uint32_t absLevel, int32_t diffLevel, const uint32_t
+ }
+ 
+ /* Calculates the cost for specific absolute transform level */
+-inline uint32_t getICRateCost(uint32_t absLevel, int32_t diffLevel, const int* greaterOneBits, const int* levelAbsBits, uint32_t absGoRice, const uint32_t c1c2Rate)
++inline uint32_t getICRateCost(uint32_t absLevel, int32_t diffLevel, const int* greaterOneBits, int levelAbsBits, uint32_t absGoRice, const uint32_t c1c2Rate)
+ {
+     X265_CHECK(absLevel, "absLevel should not be zero\n");
+ 
+@@ -143,10 +134,7 @@ inline uint32_t getICRateCost(uint32_t absLevel, int32_t diffLevel, const int* g
+     {
+         X265_CHECK((absLevel == 1) || (absLevel == 2), "absLevel range check failure\n");
+ 
+-        uint32_t rate = greaterOneBits[(absLevel == 2)];
+-        if (absLevel == 2)
+-            rate += levelAbsBits[0];
+-        return rate;
++        return absLevel == 2 ? greaterOneBits[1] + levelAbsBits : greaterOneBits[0];
+     }
+     else
+     {
+@@ -182,7 +170,6 @@ Quant::rdoQuant_t Quant::rdoQuant_func[NUM_CU_DEPTH] = {&Quant::rdoQuant<2>, &Qu
+ Quant::Quant()
+ {
+     m_resiDctCoeff = NULL;
+-    m_fencDctCoeff = NULL;
+     m_fencShortBuf = NULL;
+     m_frameNr      = NULL;
+     m_nr           = NULL;
+@@ -194,11 +181,24 @@ bool Quant::init(double psyScale, const ScalingList& scalingList, Entropy& entro
+     m_psyRdoqScale = (int32_t)(psyScale * 256.0);
+     X265_CHECK((psyScale * 256.0) < (double)MAX_INT, "psyScale value too large\n");
+     m_scalingList  = &scalingList;
+-    m_resiDctCoeff = X265_MALLOC(int16_t, MAX_TR_SIZE * MAX_TR_SIZE * 2);
+-    m_fencDctCoeff = m_resiDctCoeff + (MAX_TR_SIZE * MAX_TR_SIZE);
+-    m_fencShortBuf = X265_MALLOC(int16_t, MAX_TR_SIZE * MAX_TR_SIZE);
++    m_resiDctCoeff = X265_MALLOC(int16_t, MAX_TR_SIZE * MAX_TR_SIZE + SOURCE_DCT_COEFFS);
++    m_fencShortBuf = X265_MALLOC(int16_t, SOURCE_DCT_COEFFS);
+ 
+-    return m_resiDctCoeff && m_fencShortBuf;
++    if (!m_resiDctCoeff || !m_fencShortBuf)
++        return false;
++
++    /* Store larger transforms first to keep every cache buffer aligned. */
++    int16_t* coeff = m_resiDctCoeff + MAX_TR_SIZE * MAX_TR_SIZE;
++    int16_t* pixels = m_fencShortBuf;
++    for (int sizeIdx = NUM_TR_SIZE - 1; sizeIdx >= 0; sizeIdx--)
++    {
++        const int numCoeff = 1 << (2 * (sizeIdx + 2));
++        m_sourceDctCache[sizeIdx].coeff = coeff;
++        m_sourceDctCache[sizeIdx].pixels = pixels;
++        coeff += numCoeff;
++        pixels += numCoeff;
++    }
++    return true;
+ }
+ 
+ bool Quant::allocNoiseReduction(const x265_param& param)
+@@ -449,16 +449,6 @@ uint32_t Quant::transformNxN(const CUData& cu, const pixel* fenc, uint32_t fencS
+         else
+             primitives.cu[sizeIdx].dct(residual, m_resiDctCoeff, resiStride);
+ 
+-        /* NOTE: if RDOQ is disabled globally, psy-rdoq is also disabled, so
+-         * there is no risk of performing this DCT unnecessarily */
+-        if (usePsy)
+-        {
+-            int trSize = 1 << log2TrSize;
+-            /* perform DCT on source pixels for psy-rdoq */
+-            primitives.cu[sizeIdx].copy_ps(m_fencShortBuf, trSize, fenc, fencStride);
+-            primitives.cu[sizeIdx].dct(m_fencShortBuf, m_fencDctCoeff, trSize);
+-        }
+-
+         if (m_nr && m_nr->offset)
+         {
+             /* denoise is not applied to intra residual, so DST can be ignored */
+@@ -470,7 +460,7 @@ uint32_t Quant::transformNxN(const CUData& cu, const pixel* fenc, uint32_t fencS
+     }
+ 
+     if (m_rdoqLevel)
+-        return (this->*rdoQuant_func[log2TrSize - 2])(cu, coeff, ttype, absPartIdx, usePsy);
++        return (this->*rdoQuant_func[log2TrSize - 2])(cu, coeff, ttype, absPartIdx, usePsy, fenc, fencStride);
+     else
+     {
+         int deltaU[32 * 32];
+@@ -624,8 +614,9 @@ void Quant::invtransformNxN(const CUData& cu, int16_t* residual, uint32_t resiSt
+ 
+ /* Rate distortion optimized quantization for entropy coding engines using
+  * probability models like CABAC */
+-template<uint32_t log2TrSize>
+-uint32_t Quant::rdoQuant(const CUData& cu, int16_t* dstCoeff, TextType ttype, uint32_t absPartIdx, bool usePsy)
++template <uint32_t log2TrSize>
++uint32_t Quant::rdoQuant(const CUData &cu, int16_t *dstCoeff, TextType ttype, uint32_t absPartIdx, bool usePsy,
++                         const pixel *fenc, uint32_t fencStride)
+ {
+     const int transformShift = MAX_TR_DYNAMIC_RANGE - X265_DEPTH - log2TrSize; /* Represents scaling through forward transform */
+     int scalingListType = (cu.isIntra(absPartIdx) ? 0 : 3) + ttype;
+@@ -645,6 +636,30 @@ uint32_t Quant::rdoQuant(const CUData& cu, int16_t* dstCoeff, TextType ttype, ui
+     if (!numSig)
+         return 0;
+     const uint32_t trSize = 1 << log2TrSize;
++    SourceDctCache& sourceCache = m_sourceDctCache[log2TrSize - 2];
++    int16_t* const sourceDct = sourceCache.coeff;
++    int16_t* const sourcePixels = sourceCache.pixels;
++    if (usePsy)
++    {
++        /* Prediction candidates share the source transform for the same image block. */
++        const uint32_t sourcePartIdx = cu.m_absIdxInCTU + absPartIdx;
++        if (sourceCache.slice != cu.m_slice || sourceCache.poc != cu.m_slice->m_poc ||
++            sourceCache.cuAddr != cu.m_cuAddr || sourceCache.absPartIdx != sourcePartIdx)
++        {
++            primitives.cu[log2TrSize - 2].copy_ps(sourcePixels, trSize, fenc, fencStride);
++            primitives.cu[log2TrSize - 2].dct(sourcePixels, sourceDct, trSize);
++            sourceCache.slice = cu.m_slice;
++            sourceCache.poc = cu.m_slice->m_poc;
++            sourceCache.cuAddr = cu.m_cuAddr;
++            sourceCache.absPartIdx = sourcePartIdx;
++        }
++#if CHECKED_BUILD || _DEBUG
++        for (uint32_t y = 0; y < trSize; y++)
++            for (uint32_t x = 0; x < trSize; x++)
++                X265_CHECK(fenc[y * fencStride + x] == sourcePixels[y * trSize + x], "source DCT cache mismatch\n");
++#endif
++    }
++
+     int64_t lambda2 = m_qpParam[ttype].lambda2;
+     int64_t psyScale = ((int64_t)m_psyRdoqScale * m_qpParam[ttype].lambda);
+     /* unquant constants for measuring distortion. Scaling list quant coefficients have a (1 << 4)
+@@ -673,6 +688,7 @@ uint32_t Quant::rdoQuant(const CUData& cu, int16_t* dstCoeff, TextType ttype, ui
+ 
+     const uint32_t cgSize = (1 << MLS_CG_SIZE); /* 4x4 num coef = 16 */
+     bool bIsLuma = ttype == TEXT_LUMA;
++    const uint32_t signHideMask = cu.m_slice->m_pps->bSignHideEnabled ? -1 : 0;
+ 
+     /* total rate distortion cost of transform block, as CBF=0 */
+     int64_t totalUncodedCost = 0;
+@@ -684,8 +700,12 @@ uint32_t Quant::rdoQuant(const CUData& cu, int16_t* dstCoeff, TextType ttype, ui
+ 
+     TUEntropyCodingParameters codeParams;
+     cu.getTUEntropyCodingParameters(codeParams, absPartIdx, log2TrSize, bIsLuma);
++    const uint16_t* const scan = codeParams.scan;
++    const uint16_t* const scanCG = codeParams.scanCG;
++    const uint16_t* const scan4x4 = g_scan4x4[codeParams.scanType];
++    const ScanType scanType = codeParams.scanType;
++    const uint32_t firstSignificanceMapContext = codeParams.firstSignificanceMapContext;
+     const uint32_t log2TrSizeCG = log2TrSize - 2;
+-    const uint32_t cgNum = 1 << (log2TrSizeCG * 2);
+     const uint32_t cgStride = (trSize >> MLS_CG_LOG2_SIZE);
+ 
+     uint8_t coeffNum[MLS_GRP_NUM];      // value range[0, 16]
+@@ -698,7 +718,7 @@ uint32_t Quant::rdoQuant(const CUData& cu, int16_t* dstCoeff, TextType ttype, ui
+     memset(coeffSign, 0, sizeof(coeffNum) * sizeof(uint16_t));
+     memset(coeffFlag, 0, sizeof(coeffNum) * sizeof(uint16_t));
+ #endif
+-    const int lastScanPos = primitives.scanPosLast(codeParams.scan, dstCoeff, coeffSign, coeffFlag, coeffNum, numSig, g_scan4x4[codeParams.scanType], trSize);
++    const int lastScanPos = primitives.scanPosLast(scan, dstCoeff, coeffSign, coeffFlag, coeffNum, numSig, scan4x4, trSize);
+     const int cgLastScanPos = (lastScanPos >> LOG2_SCAN_SET_SIZE);
+ 
+ 
+@@ -708,98 +728,30 @@ uint32_t Quant::rdoQuant(const CUData& cu, int16_t* dstCoeff, TextType ttype, ui
+     uint32_t scanPos = 0;
+     uint32_t c1 = 1;
+ 
+-    // process trail all zero Coeff Group
+-
+-    /* coefficients after lastNZ have no distortion signal cost */
+-    const int zeroCG = cgNum - 1 - cgLastScanPos;
+-    memset(&costCoeff[(cgLastScanPos + 1) << MLS_CG_SIZE], 0, zeroCG * MLS_CG_BLK_SIZE * sizeof(int64_t));
+-    memset(&costSig[(cgLastScanPos + 1) << MLS_CG_SIZE], 0, zeroCG * MLS_CG_BLK_SIZE * sizeof(int64_t));
+-
+-    /* sum zero coeff (uncodec) cost */
+-
+-    // TODO: does we need these cost?
++    /* Initialize the uncoded distortion for every coefficient. This lets the
++     * coefficient loop replace uncoded costs with coded costs as needed. */
+     if (usePsyMask)
+     {
+-        for (int cgScanPos = cgLastScanPos + 1; cgScanPos < (int)cgNum ; cgScanPos++)
+-        {
+-            X265_CHECK(coeffNum[cgScanPos] == 0, "count of coeff failure\n");
+-            uint32_t scanPosBase = (cgScanPos << MLS_CG_SIZE);
+-            uint32_t blkPos      = codeParams.scan[scanPosBase];
+-#if X265_ARCH_X86
+-            bool enable512 = detect512();
+-            if (enable512)
+-                primitives.cu[log2TrSize - 2].psyRdoQuant(m_resiDctCoeff, m_fencDctCoeff, costUncoded, &totalUncodedCost, &totalRdCost, &psyScale, blkPos);
+-            else
+-            {
+-                primitives.cu[log2TrSize - 2].psyRdoQuant_1p(m_resiDctCoeff,  costUncoded, &totalUncodedCost, &totalRdCost,blkPos);
+-                primitives.cu[log2TrSize - 2].psyRdoQuant_2p(m_resiDctCoeff, m_fencDctCoeff, costUncoded, &totalUncodedCost, &totalRdCost, &psyScale, blkPos);
+-            }
+-#else
+-            primitives.cu[log2TrSize - 2].psyRdoQuant_1p(m_resiDctCoeff, costUncoded, &totalUncodedCost, &totalRdCost, blkPos);
+-            primitives.cu[log2TrSize - 2].psyRdoQuant_2p(m_resiDctCoeff, m_fencDctCoeff, costUncoded, &totalUncodedCost, &totalRdCost, &psyScale, blkPos);
+-#endif
+-        }
++        primitives.cu[log2TrSize - 2].psyRdoQuantAll(m_resiDctCoeff, sourceDct, costUncoded, &totalUncodedCost, &totalRdCost, &psyScale);
++
++        /* DC distortion does not include the psy-RDOQ reconstruction bias. */
++        int64_t dcPsyCost = PSYVALUE(sourceDct[0] - m_resiDctCoeff[0]);
++        costUncoded[0] += dcPsyCost;
++        totalUncodedCost += dcPsyCost;
++        totalRdCost += dcPsyCost;
+     }
+     else
+-    {
+-        // non-psy path
+-        for (int cgScanPos = cgLastScanPos + 1; cgScanPos < (int)cgNum ; cgScanPos++)
+-        {
+-            X265_CHECK(coeffNum[cgScanPos] == 0, "count of coeff failure\n");
+-            uint32_t scanPosBase = (cgScanPos << MLS_CG_SIZE);
+-            uint32_t blkPos      = codeParams.scan[scanPosBase];
+-            primitives.cu[log2TrSize - 2].nonPsyRdoQuant(m_resiDctCoeff, costUncoded, &totalUncodedCost, &totalRdCost, blkPos);
+-        }
+-    }
+-    static const uint8_t table_cnt[5][SCAN_SET_SIZE] =
+-    {
+-        // patternSigCtx = 0
+-        {
+-            2, 1, 1, 0,
+-            1, 1, 0, 0,
+-            1, 0, 0, 0,
+-            0, 0, 0, 0,
+-        },
+-        // patternSigCtx = 1
+-        {
+-            2, 2, 2, 2,
+-            1, 1, 1, 1,
+-            0, 0, 0, 0,
+-            0, 0, 0, 0,
+-        },
+-        // patternSigCtx = 2
+-        {
+-            2, 1, 0, 0,
+-            2, 1, 0, 0,
+-            2, 1, 0, 0,
+-            2, 1, 0, 0,
+-        },
+-        // patternSigCtx = 3
+-        {
+-            2, 2, 2, 2,
+-            2, 2, 2, 2,
+-            2, 2, 2, 2,
+-            2, 2, 2, 2,
+-        },
+-        // 4x4
+-        {
+-            0, 1, 4, 5,
+-            2, 3, 4, 5,
+-            6, 6, 8, 8,
+-            7, 7, 8, 8
+-        }
+-    };
+-
++        primitives.cu[log2TrSize - 2].nonPsyRdoQuantAll(m_resiDctCoeff, costUncoded, &totalUncodedCost, &totalRdCost);
+     /* iterate over coding groups in reverse scan order */
+     for (int cgScanPos = cgLastScanPos; cgScanPos >= 0; cgScanPos--)
+     {
+         uint32_t ctxSet = (cgScanPos && bIsLuma) ? 2 : 0;
+-        const uint32_t cgBlkPos = codeParams.scanCG[cgScanPos];
++        const uint32_t cgBlkPos = scanCG[cgScanPos];
+         const uint32_t cgPosY   = cgBlkPos >> log2TrSizeCG;
+         const uint32_t cgPosX   = cgBlkPos & ((1 << log2TrSizeCG) - 1);
+         const uint64_t cgBlkPosMask = ((uint64_t)1 << cgBlkPos);
+         const int patternSigCtx = calcPatternSigCtx(sigCoeffGroupFlag64, cgPosX, cgPosY, cgBlkPos, cgStride);
+-        const int ctxSigOffset = codeParams.firstSignificanceMapContext + (cgScanPos && bIsLuma ? 3 : 0);
++        const int ctxSigOffset = firstSignificanceMapContext + (cgScanPos && bIsLuma ? 3 : 0);
+ 
+         if (c1 == 0)
+             ctxSet++;
+@@ -807,63 +759,6 @@ uint32_t Quant::rdoQuant(const CUData& cu, int16_t* dstCoeff, TextType ttype, ui
+ 
+         if (cgScanPos && (coeffNum[cgScanPos] == 0))
+         {
+-            // TODO: does we need zero-coeff cost?
+-            const uint32_t scanPosBase = (cgScanPos << MLS_CG_SIZE);
+-            uint32_t blkPos = codeParams.scan[scanPosBase];
+-            if (usePsyMask)
+-            {
+-#if X265_ARCH_X86
+-                bool enable512 = detect512();
+-                if (enable512)
+-                    primitives.cu[log2TrSize - 2].psyRdoQuant(m_resiDctCoeff, m_fencDctCoeff, costUncoded, &totalUncodedCost, &totalRdCost, &psyScale, blkPos);
+-                else
+-                {
+-                    primitives.cu[log2TrSize - 2].psyRdoQuant_1p(m_resiDctCoeff, costUncoded, &totalUncodedCost, &totalRdCost, blkPos);
+-                    primitives.cu[log2TrSize - 2].psyRdoQuant_2p(m_resiDctCoeff, m_fencDctCoeff, costUncoded, &totalUncodedCost, &totalRdCost, &psyScale, blkPos);
+-                }
+-#else
+-                primitives.cu[log2TrSize - 2].psyRdoQuant_1p(m_resiDctCoeff, costUncoded, &totalUncodedCost, &totalRdCost, blkPos);
+-                primitives.cu[log2TrSize - 2].psyRdoQuant_2p(m_resiDctCoeff, m_fencDctCoeff, costUncoded, &totalUncodedCost, &totalRdCost, &psyScale, blkPos);
+-#endif
+-                blkPos = codeParams.scan[scanPosBase];
+-                for (int y = 0; y < MLS_CG_SIZE; y++)
+-                {
+-                    for (int x = 0; x < MLS_CG_SIZE; x++)
+-                    {
+-                        const uint32_t scanPosOffset =  y * MLS_CG_SIZE + x;
+-                        const uint32_t ctxSig = table_cnt[patternSigCtx][g_scan4x4[codeParams.scanType][scanPosOffset]] + ctxSigOffset;
+-                        X265_CHECK(trSize > 4, "trSize check failure\n");
+-                        X265_CHECK(ctxSig == getSigCtxInc(patternSigCtx, log2TrSize, trSize, codeParams.scan[scanPosBase + scanPosOffset], bIsLuma, codeParams.firstSignificanceMapContext), "sigCtx check failure\n");
+-
+-                        costSig[scanPosBase + scanPosOffset] = SIGCOST(estBitsSbac.significantBits[0][ctxSig]);
+-                        costCoeff[scanPosBase + scanPosOffset] = costUncoded[blkPos + x];
+-                        sigRateDelta[blkPos + x] = estBitsSbac.significantBits[1][ctxSig] - estBitsSbac.significantBits[0][ctxSig];
+-                    }
+-                    blkPos += trSize;
+-                }
+-            }
+-            else
+-            {
+-                // non-psy path
+-                primitives.cu[log2TrSize - 2].nonPsyRdoQuant(m_resiDctCoeff, costUncoded, &totalUncodedCost, &totalRdCost, blkPos);
+-                blkPos = codeParams.scan[scanPosBase];
+-                for (int y = 0; y < MLS_CG_SIZE; y++)
+-                {
+-                    for (int x = 0; x < MLS_CG_SIZE; x++)
+-                    {
+-                        const uint32_t scanPosOffset =  y * MLS_CG_SIZE + x;
+-                        const uint32_t ctxSig = table_cnt[patternSigCtx][g_scan4x4[codeParams.scanType][scanPosOffset]] + ctxSigOffset;
+-                        X265_CHECK(trSize > 4, "trSize check failure\n");
+-                        X265_CHECK(ctxSig == getSigCtxInc(patternSigCtx, log2TrSize, trSize, codeParams.scan[scanPosBase + scanPosOffset], bIsLuma, codeParams.firstSignificanceMapContext), "sigCtx check failure\n");
+-
+-                        costSig[scanPosBase + scanPosOffset] = SIGCOST(estBitsSbac.significantBits[0][ctxSig]);
+-                        costCoeff[scanPosBase + scanPosOffset] = costUncoded[blkPos + x];
+-                        sigRateDelta[blkPos + x] = estBitsSbac.significantBits[1][ctxSig] - estBitsSbac.significantBits[0][ctxSig];
+-                    }
+-                    blkPos += trSize;
+-                }
+-            }
+-
+             /* there were no coded coefficients in this coefficient group */
+             {
+                 uint32_t ctxSig = getSigCoeffGroupCtxInc(sigCoeffGroupFlag64, cgPosX, cgPosY, cgBlkPos, cgStride);
+@@ -883,56 +778,32 @@ uint32_t Quant::rdoQuant(const CUData& cu, int16_t* dstCoeff, TextType ttype, ui
+         uint32_t c1Idx       = 0;
+         uint32_t c2Idx       = 0;
+         /* iterate over coefficients in each group in reverse scan order */
+-        for (int scanPosinCG = cgSize - 1; scanPosinCG >= 0; scanPosinCG--)
++        const uint32_t scanPosBase = cgScanPos << MLS_CG_SIZE;
++        const int lastScanPosinCG = X265_MIN(lastScanPos - (int)scanPosBase, (int)cgSize - 1);
++        for (int scanPosinCG = lastScanPosinCG; scanPosinCG >= 0; scanPosinCG--)
+         {
+-            scanPos              = (cgScanPos << MLS_CG_SIZE) + scanPosinCG;
+-            uint32_t blkPos      = codeParams.scan[scanPos];
++            scanPos              = scanPosBase + scanPosinCG;
++            uint32_t blkPos      = scan[scanPos];
+             uint32_t maxAbsLevel = dstCoeff[blkPos];                  /* abs(quantized coeff) */
+             int signCoef         = m_resiDctCoeff[blkPos];            /* pre-quantization DCT coeff */
+-            int predictedCoef    = m_fencDctCoeff[blkPos] - signCoef; /* predicted DCT = source DCT - residual DCT*/
+-
+-            /* RDOQ measures distortion as the squared difference between the unquantized coded level
+-             * and the original DCT coefficient. The result is shifted scaleBits to account for the
+-             * FIX15 nature of the CABAC cost tables minus the forward transform scale */
+-
+-            /* cost of not coding this coefficient (all distortion, no signal bits) */
+-            costUncoded[blkPos] = ((int64_t)signCoef * signCoef) << scaleBits;
+-            X265_CHECK((!!scanPos ^ !!blkPos) == 0, "failed on (blkPos=0 && scanPos!=0)\n");
+-            if (usePsyMask & scanPos)
+-                /* when no residual coefficient is coded, predicted coef == recon coef */
+-                costUncoded[blkPos] -= PSYVALUE(predictedCoef);
+-
+-            totalUncodedCost += costUncoded[blkPos];
++            int predictedCoef    = sourceDct[blkPos] - signCoef; /* predicted DCT = source DCT - residual DCT*/
++            int64_t uncodedCost = costUncoded[blkPos];
+ 
+             // coefficient level estimation
+             const int* greaterOneBits = estBitsSbac.greaterOneBits[4 * ctxSet + c1];
+-            //const uint32_t ctxSig = (blkPos == 0) ? 0 : table_cnt[(trSize == 4) ? 4 : patternSigCtx][g_scan4x4[codeParams.scanType][scanPosinCG]] + ctxSigOffset;
+             static const uint64_t table_cnt64[4] = {0x0000000100110112ULL, 0x0000000011112222ULL, 0x0012001200120012ULL, 0x2222222222222222ULL};
+             uint64_t ctxCnt = (trSize == 4) ? 0x8877886654325410ULL : table_cnt64[patternSigCtx];
+-            const uint32_t ctxSig = (blkPos == 0) ? 0 : ((ctxCnt >> (4 * g_scan4x4[codeParams.scanType][scanPosinCG])) & 0xF) + ctxSigOffset;
+-            // NOTE: above equal to 'table_cnt[(trSize == 4) ? 4 : patternSigCtx][g_scan4x4[codeParams.scanType][scanPosinCG]] + ctxSigOffset'
+-            X265_CHECK(ctxSig == getSigCtxInc(patternSigCtx, log2TrSize, trSize, blkPos, bIsLuma, codeParams.firstSignificanceMapContext), "sigCtx check failure\n");
+-
+-            // before find lastest non-zero coeff
+-            if (scanPos > (uint32_t)lastScanPos)
+-            {
+-                /* coefficients after lastNZ have no distortion signal cost */
+-                costCoeff[scanPos] = 0;
+-                costSig[scanPos] = 0;
++            const uint32_t ctxSig = (blkPos == 0) ? 0 : ((ctxCnt >> (4 * scan4x4[scanPosinCG])) & 0xF) + ctxSigOffset;
++            X265_CHECK(ctxSig == getSigCtxInc(patternSigCtx, log2TrSize, trSize, blkPos, bIsLuma, firstSignificanceMapContext), "sigCtx check failure\n");
+ 
+-                /* No non-zero coefficient yet found, but this does not mean
+-                 * there is no uncoded-cost for this coefficient. Pre-
+-                 * quantization the coefficient may have been non-zero */
+-                totalRdCost += costUncoded[blkPos];
+-            }
+-            else if (!(subFlagMask & 1))
++            if (!(subFlagMask & 1))
+             {
+                 // fast zero coeff path
+                 /* set default costs to uncoded costs */
+                 costSig[scanPos] = SIGCOST(estBitsSbac.significantBits[0][ctxSig]);
+-                costCoeff[scanPos] = costUncoded[blkPos] + costSig[scanPos];
++                costCoeff[scanPos] = uncodedCost + costSig[scanPos];
+                 sigRateDelta[blkPos] = estBitsSbac.significantBits[1][ctxSig] - estBitsSbac.significantBits[0][ctxSig];
+-                totalRdCost += costCoeff[scanPos];
++                totalRdCost += costCoeff[scanPos] - uncodedCost;
+                 rateIncUp[blkPos] = greaterOneBits[0];
+ 
+                 subFlagMask >>= 1;
+@@ -965,7 +836,7 @@ uint32_t Quant::rdoQuant(const CUData& cu, int16_t* dstCoeff, TextType ttype, ui
+                     {
+                         /* set default costs to uncoded costs */
+                         costSig[scanPos] = SIGCOST(estBitsSbac.significantBits[0][ctxSig]);
+-                        costCoeff[scanPos] = costUncoded[blkPos] + costSig[scanPos];
++                        costCoeff[scanPos] = uncodedCost + costSig[scanPos];
+                     }
+                     sigRateDelta[blkPos] = estBitsSbac.significantBits[1][ctxSig] - estBitsSbac.significantBits[0][ctxSig];
+                     sigCoefBits = estBitsSbac.significantBits[1][ctxSig];
+@@ -976,7 +847,7 @@ uint32_t Quant::rdoQuant(const CUData& cu, int16_t* dstCoeff, TextType ttype, ui
+                 if (maxAbsLevel == 1)
+                 {
+                     uint32_t levelBits = (c1c2idx & 1) ? greaterOneBits[0] + IEP_RATE : ((1 + goRiceParam) << 15) + IEP_RATE;
+-                    X265_CHECK(levelBits == getICRateCost(1, 1 - baseLevel, greaterOneBits, levelAbsBits, goRiceParam, c1c2Rate) + IEP_RATE, "levelBits mistake\n");
++                    X265_CHECK(levelBits == getICRateCost(1, 1 - baseLevel, greaterOneBits, levelAbsBits[0], goRiceParam, c1c2Rate) + IEP_RATE, "levelBits mistake\n");
+ 
+                     int unquantAbsLevel = unQuantLevel >> unquantShift;
+                     X265_CHECK(UNQUANT(1) == unquantAbsLevel, "DQuant check failed\n");
+@@ -999,8 +870,8 @@ uint32_t Quant::rdoQuant(const CUData& cu, int16_t* dstCoeff, TextType ttype, ui
+                 }
+                 else if (maxAbsLevel)
+                 {
+-                    uint32_t levelBits0 = getICRateCost(maxAbsLevel,     maxAbsLevel     - baseLevel, greaterOneBits, levelAbsBits, goRiceParam, c1c2Rate) + IEP_RATE;
+-                    uint32_t levelBits1 = getICRateCost(maxAbsLevel - 1, maxAbsLevel - 1 - baseLevel, greaterOneBits, levelAbsBits, goRiceParam, c1c2Rate) + IEP_RATE;
++                    uint32_t levelBits0 = getICRateCost(maxAbsLevel,     maxAbsLevel     - baseLevel, greaterOneBits, levelAbsBits[0], goRiceParam, c1c2Rate) + IEP_RATE;
++                    uint32_t levelBits1 = getICRateCost(maxAbsLevel - 1, maxAbsLevel - 1 - baseLevel, greaterOneBits, levelAbsBits[0], goRiceParam, c1c2Rate) + IEP_RATE;
+ 
+                     const uint32_t preDQuantLevelDiff = (unquantScale[blkPos] << per);
+ 
+@@ -1039,10 +910,10 @@ uint32_t Quant::rdoQuant(const CUData& cu, int16_t* dstCoeff, TextType ttype, ui
+                 }
+ 
+                 dstCoeff[blkPos] = (int16_t)level;
+-                totalRdCost += costCoeff[scanPos];
++                totalRdCost += costCoeff[scanPos] - uncodedCost;
+ 
+                 /* record costs for sign-hiding performed at the end */
+-                if ((cu.m_slice->m_pps->bSignHideEnabled ? ~0 : 0) & level)
++                if (signHideMask & level)
+                 {
+                     const int32_t diff0 = level - 1 - baseLevel;
+                     const int32_t diff2 = level + 1 - baseLevel;
+@@ -1075,9 +946,9 @@ uint32_t Quant::rdoQuant(const CUData& cu, int16_t* dstCoeff, TextType ttype, ui
+                     }
+                     else
+                     {
+-                        rate1 = getICRate(level + 0, diff0 + 1, greaterOneBits, levelAbsBits, goRiceParam, maxVlc, c1c2Rate);
+-                        rate2 = getICRate(level + 1, diff0 + 2, greaterOneBits, levelAbsBits, goRiceParam, maxVlc, c1c2Rate);
+-                        rate0 = getICRate(level - 1, diff0 + 0, greaterOneBits, levelAbsBits, goRiceParam, maxVlc, c1c2Rate);
++                        rate1 = getICRate(level + 0, diff0 + 1, greaterOneBits, levelAbsBits[0], goRiceParam, maxVlc, c1c2Rate);
++                        rate2 = getICRate(level + 1, diff0 + 2, greaterOneBits, levelAbsBits[0], goRiceParam, maxVlc, c1c2Rate);
++                        rate0 = getICRate(level - 1, diff0 + 0, greaterOneBits, levelAbsBits[0], goRiceParam, maxVlc, c1c2Rate);
+                     }
+                     rateIncUp[blkPos] = rate2 - rate1;
+                     rateIncDown[blkPos] = rate0 - rate1;
+@@ -1112,7 +983,7 @@ uint32_t Quant::rdoQuant(const CUData& cu, int16_t* dstCoeff, TextType ttype, ui
+                 {
+                     sigCoeffGroupFlag64 |= cgBlkPosMask;
+                     cgRdStats.codedLevelAndDist += costCoeff[scanPos] - costSig[scanPos];
+-                    cgRdStats.uncodedDist += costUncoded[blkPos];
++                    cgRdStats.uncodedDist += uncodedCost;
+                     cgRdStats.nnzBeforePos0 += scanPosinCG;
+                 }
+             }
+@@ -1120,11 +991,9 @@ uint32_t Quant::rdoQuant(const CUData& cu, int16_t* dstCoeff, TextType ttype, ui
+             cgRdStats.sigCost += costSig[scanPos];
+         } /* end for (scanPosinCG) */
+ 
+-        X265_CHECK((cgScanPos << MLS_CG_SIZE) == (int)scanPos, "scanPos mistake\n");
++        X265_CHECK(scanPosBase == scanPos, "scanPos mistake\n");
+         cgRdStats.sigCost0 = costSig[scanPos];
+ 
+-        costCoeffGroupSig[cgScanPos] = 0;
+-
+         /* nothing to do at this case */
+         X265_CHECK(cgLastScanPos >= 0, "cgLastScanPos check failure\n");
+ 
+@@ -1148,7 +1017,8 @@ uint32_t Quant::rdoQuant(const CUData& cu, int16_t* dstCoeff, TextType ttype, ui
+ 
+             uint32_t sigCtx = getSigCoeffGroupCtxInc(sigCoeffGroupFlag64, cgPosX, cgPosY, cgBlkPos, cgStride);
+ 
+-            int64_t costZeroCG = totalRdCost + SIGCOST(estBitsSbac.significantCoeffGroupBits[sigCtx][0]);
++            const int64_t sigCost0 = SIGCOST(estBitsSbac.significantCoeffGroupBits[sigCtx][0]);
++            int64_t costZeroCG = totalRdCost + sigCost0;
+             costZeroCG += cgRdStats.uncodedDist;       /* add distortion for resetting non-zero levels to zero levels */
+             costZeroCG -= cgRdStats.codedLevelAndDist; /* remove distortion and level cost of coded coefficients */
+             costZeroCG -= cgRdStats.sigCost;           /* remove signaling cost of significant coeff bitmap */
+@@ -1160,10 +1030,10 @@ uint32_t Quant::rdoQuant(const CUData& cu, int16_t* dstCoeff, TextType ttype, ui
+             {
+                 sigCoeffGroupFlag64 &= ~cgBlkPosMask;
+                 totalRdCost = costZeroCG;
+-                costCoeffGroupSig[cgScanPos] = SIGCOST(estBitsSbac.significantCoeffGroupBits[sigCtx][0]);
++                costCoeffGroupSig[cgScanPos] = sigCost0;
+ 
+                 /* reset all coeffs to 0. UNCODE THIS COEFF GROUP! */
+-                const uint32_t blkPos = codeParams.scan[cgScanPos * cgSize];
++                const uint32_t blkPos = scan[scanPosBase];
+                 memset(&dstCoeff[blkPos + 0 * trSize], 0, 4 * sizeof(*dstCoeff));
+                 memset(&dstCoeff[blkPos + 1 * trSize], 0, 4 * sizeof(*dstCoeff));
+                 memset(&dstCoeff[blkPos + 2 * trSize], 0, 4 * sizeof(*dstCoeff));
+@@ -1210,7 +1080,7 @@ uint32_t Quant::rdoQuant(const CUData& cu, int16_t* dstCoeff, TextType ttype, ui
+             /* the presence of these coefficient groups are inferred, they have no bit in
+              * sigCoeffGroupFlag64 and no saved costCoeffGroupSig[] cost */
+         }
+-        else if (sigCoeffGroupFlag64 & (1ULL << codeParams.scanCG[cgScanPos]))
++        else if (sigCoeffGroupFlag64 & (1ULL << scanCG[cgScanPos]))
+         {
+             /* remove cost of significant coeff group flag, the group's presence would be inferred
+              * from lastNZ if it were present in this group */
+@@ -1223,21 +1093,20 @@ uint32_t Quant::rdoQuant(const CUData& cu, int16_t* dstCoeff, TextType ttype, ui
+             continue;
+         }
+ 
+-        for (int scanPosinCG = cgSize - 1; scanPosinCG >= 0; scanPosinCG--)
++        const int lastScanPosinCG = X265_MIN(lastScanPos - (cgScanPos << MLS_CG_SIZE), (int)cgSize - 1);
++        for (int scanPosinCG = lastScanPosinCG; scanPosinCG >= 0; scanPosinCG--)
+         {
+             scanPos = cgScanPos * cgSize + scanPosinCG;
+-            if ((int)scanPos > lastScanPos)
+-                continue;
+ 
+             /* if the coefficient was coded, measure the RD cost of it as the last non-zero and then
+              * continue as if it were uncoded. If the coefficient was already uncoded, remove the
+              * cost of signaling it as not-significant */
+-            uint32_t blkPos = codeParams.scan[scanPos];
++            uint32_t blkPos = scan[scanPos];
+             if (dstCoeff[blkPos])
+             {
+                 // Calculates the cost of signaling the last significant coefficient in the block 
+                 uint32_t pos[2] = { (blkPos & (trSize - 1)), (blkPos >> log2TrSize) };
+-                if (codeParams.scanType == SCAN_VER)
++                if (scanType == SCAN_VER)
+                     std::swap(pos[0], pos[1]);
+                 uint32_t bitsLastNZ = 0;
+ 
+@@ -1276,7 +1145,7 @@ uint32_t Quant::rdoQuant(const CUData& cu, int16_t* dstCoeff, TextType ttype, ui
+     numSig = 0;
+     for (int pos = 0; pos < bestLastIdx; pos++)
+     {
+-        int blkPos = codeParams.scan[pos];
++        int blkPos = scan[pos];
+         int level  = dstCoeff[blkPos];
+         numSig += (level != 0);
+ 
+@@ -1286,14 +1155,15 @@ uint32_t Quant::rdoQuant(const CUData& cu, int16_t* dstCoeff, TextType ttype, ui
+ 
+     // Average 49.62 pixels
+     /* clean uncoded coefficients */
+-    X265_CHECK((uint32_t)(fastMin(lastScanPos, bestLastIdx) | (SCAN_SET_SIZE - 1)) < trSize * trSize, "array beyond bound\n");
+-    for (int pos = bestLastIdx; pos <= (fastMin(lastScanPos, bestLastIdx) | (SCAN_SET_SIZE - 1)); pos++)
++    X265_CHECK((uint32_t)(X265_MIN(lastScanPos, bestLastIdx) | (SCAN_SET_SIZE - 1)) < trSize * trSize,
++               "array beyond bound\n");
++    for (int pos = bestLastIdx; pos <= (X265_MIN(lastScanPos, bestLastIdx) | (SCAN_SET_SIZE - 1)); pos++)
+     {
+-        dstCoeff[codeParams.scan[pos]] = 0;
++        dstCoeff[scan[pos]] = 0;
+     }
+     for (int pos = (bestLastIdx & ~(SCAN_SET_SIZE - 1)) + SCAN_SET_SIZE; pos <= lastScanPos; pos += SCAN_SET_SIZE)
+     {
+-        const uint32_t blkPos = codeParams.scan[pos];
++        const uint32_t blkPos = scan[pos];
+         memset(&dstCoeff[blkPos + 0 * trSize], 0, 4 * sizeof(*dstCoeff));
+         memset(&dstCoeff[blkPos + 1 * trSize], 0, 4 * sizeof(*dstCoeff));
+         memset(&dstCoeff[blkPos + 2 * trSize], 0, 4 * sizeof(*dstCoeff));
+@@ -1301,7 +1171,7 @@ uint32_t Quant::rdoQuant(const CUData& cu, int16_t* dstCoeff, TextType ttype, ui
+     }
+ 
+     /* rate-distortion based sign-hiding */
+-    if (cu.m_slice->m_pps->bSignHideEnabled && numSig >= 2)
++    if (signHideMask && numSig >= 2)
+     {
+         const int realLastScanPos = (bestLastIdx - 1) >> LOG2_SCAN_SET_SIZE;
+         int lastCG = 1;
+@@ -1311,24 +1181,24 @@ uint32_t Quant::rdoQuant(const CUData& cu, int16_t* dstCoeff, TextType ttype, ui
+             int subPos = subSet << LOG2_SCAN_SET_SIZE;
+             int n;
+ 
+-            if (!(sigCoeffGroupFlag64 & (1ULL << codeParams.scanCG[subSet])))
++            if (!(sigCoeffGroupFlag64 & (1ULL << scanCG[subSet])))
+                 continue;
+ 
+             /* measure distance between first and last non-zero coef in this
+              * coding group */
+-            const uint32_t posFirstLast = primitives.findPosFirstLast(&dstCoeff[codeParams.scan[subPos]], trSize, g_scan4x4[codeParams.scanType]);
++            const uint32_t posFirstLast = primitives.findPosFirstLast(&dstCoeff[scan[subPos]], trSize, scan4x4);
+             const int firstNZPosInCG = (uint8_t)posFirstLast;
+             const int lastNZPosInCG = (int8_t)(posFirstLast >> 8);
+             const uint32_t absSumSign = posFirstLast;
+ 
+             if (lastNZPosInCG - firstNZPosInCG >= SBH_THRESHOLD)
+             {
+-                const int32_t signbit = ((int32_t)dstCoeff[codeParams.scan[subPos + firstNZPosInCG]]);
++                const int32_t signbit = ((int32_t)dstCoeff[scan[subPos + firstNZPosInCG]]);
+ 
+ #if CHECKED_BUILD || _DEBUG
+                 int32_t absSum_dummy = 0;
+                 for (n = firstNZPosInCG; n <= lastNZPosInCG; n++)
+-                    absSum_dummy += dstCoeff[codeParams.scan[n + subPos]];
++                    absSum_dummy += dstCoeff[scan[n + subPos]];
+                 X265_CHECK(((uint32_t)absSum_dummy & 1) == (absSumSign >> 31), "absSumSign check failure\n");
+ #endif
+ 
+@@ -1343,11 +1213,11 @@ uint32_t Quant::rdoQuant(const CUData& cu, int16_t* dstCoeff, TextType ttype, ui
+                     uint32_t minPos = 0;
+                     int8_t finalChange = 0;
+                     int curChange = 0;
+-                    uint32_t lastCoeffAdjust = (lastCG & (abs(dstCoeff[codeParams.scan[lastNZPosInCG + subPos]]) == 1)) * 4 * IEP_RATE;
++                    uint32_t lastCoeffAdjust = (lastCG & (abs(dstCoeff[scan[lastNZPosInCG + subPos]]) == 1)) * 4 * IEP_RATE;
+ 
+                     for (n = (lastCG ? lastNZPosInCG : SCAN_SET_SIZE - 1); n >= 0; --n)
+                     {
+-                        const uint32_t blkPos = codeParams.scan[n + subPos];
++                        const uint32_t blkPos = scan[n + subPos];
+                         const int32_t signCoef = m_resiDctCoeff[blkPos]; /* pre-quantization DCT coeff */
+                         const int absLevel = abs(dstCoeff[blkPos]);
+                         // TODO: this is constant in non-scaling mode
+@@ -1506,4 +1376,3 @@ uint32_t Quant::getSigCtxInc(uint32_t patternSigCtx, uint32_t log2TrSize, uint32
+ 
+     return (bIsLuma && (posX | posY) >= 4) ? 3 + offset : offset;
+ }
+-
+diff --git a/source/common/quant.h b/source/common/quant.h
+index 21ec217..53618b9 100644
+--- a/source/common/quant.h
++++ b/source/common/quant.h
+@@ -34,6 +34,7 @@ namespace X265_NS {
+ 
+ class CUData;
+ class Entropy;
++class Slice;
+ struct TUEntropyCodingParameters;
+ 
+ struct QpParam
+@@ -86,9 +87,23 @@ protected:
+     int                m_rdoqLevel;
+     int32_t            m_psyRdoqScale;  // dynamic range [0,50] * 256 = 14-bits
+     int16_t*           m_resiDctCoeff;
+-    int16_t*           m_fencDctCoeff;
+     int16_t*           m_fencShortBuf;
+ 
++    enum { SOURCE_DCT_COEFFS = 16 + 64 + 256 + 1024 };
++
++    struct SourceDctCache
++    {
++        /* Slice objects can be recycled, so the picture order count is part of the key. */
++        const Slice *slice;
++        int poc;
++        uint32_t cuAddr;
++        uint32_t absPartIdx;
++        int16_t* coeff;
++        int16_t* pixels;
++
++        SourceDctCache() : slice(NULL), poc(0), cuAddr(0), absPartIdx(0), coeff(NULL), pixels(NULL) {}
++    } m_sourceDctCache[NUM_TR_SIZE];
++
+     enum { IEP_RATE = 32768 }; /* FIX15 cost of an equal probable bit */
+ 
+ public:
+@@ -154,13 +169,15 @@ protected:
+ 
+     uint32_t signBitHidingHDQ(int16_t* qcoeff, int32_t* deltaU, uint32_t numSig, const TUEntropyCodingParameters &codingParameters, uint32_t log2TrSize);
+ 
+-    template<uint32_t log2TrSize>
+-    uint32_t rdoQuant(const CUData& cu, int16_t* dstCoeff, TextType ttype, uint32_t absPartIdx, bool usePsy);
++    template <uint32_t log2TrSize>
++    uint32_t rdoQuant(const CUData &cu, int16_t *dstCoeff, TextType ttype, uint32_t absPartIdx, bool usePsy,
++                      const pixel *fenc, uint32_t fencStride);
+ 
+-public:
+-    typedef uint32_t (Quant::*rdoQuant_t)(const CUData& cu, int16_t* dstCoeff, TextType ttype, uint32_t absPartIdx, bool usePsy);
++  public:
++    typedef uint32_t (Quant::*rdoQuant_t)(const CUData &cu, int16_t *dstCoeff, TextType ttype, uint32_t absPartIdx,
++                                          bool usePsy, const pixel *fenc, uint32_t fencStride);
+ 
+-private:
++  private:
+     static rdoQuant_t rdoQuant_func[NUM_CU_DEPTH];
+ };
+ }
+diff --git a/source/common/x86/asm-primitives.cpp b/source/common/x86/asm-primitives.cpp
+index adec57d..dbeb0b1 100644
+--- a/source/common/x86/asm-primitives.cpp
++++ b/source/common/x86/asm-primitives.cpp
+@@ -1480,6 +1480,12 @@ void setupAssemblyPrimitives(EncoderPrimitives &p, int cpuMask) // Main10
+     }
+     if (cpuMask & X265_CPU_AVX2)
+     {
++#if X86_64
++        p.cu[BLOCK_4x4].psyRdoQuantAll = PFX(psyRdoQuantAll4_avx2);
++        p.cu[BLOCK_8x8].psyRdoQuantAll = PFX(psyRdoQuantAll8_avx2);
++        p.cu[BLOCK_16x16].psyRdoQuantAll = PFX(psyRdoQuantAll16_avx2);
++        p.cu[BLOCK_32x32].psyRdoQuantAll = PFX(psyRdoQuantAll32_avx2);
++#endif
+ #if X265_DEPTH == 12
+         ASSIGN_SA8D(avx2);
+ #endif
+@@ -1654,6 +1660,8 @@ void setupAssemblyPrimitives(EncoderPrimitives &p, int cpuMask) // Main10
+         p.cu[BLOCK_32x32].intra_pred[DC_IDX] = PFX(intra_pred_dc32_avx2);
+ 
+         p.pu[LUMA_48x64].satd = PFX(pixel_satd_48x64_avx2);
++        p.pu[LUMA_8x8].sad = PFX(pixel_sad_8x8_avx2);
++        p.pu[LUMA_8x8].sad_x4 = PFX(pixel_sad_x4_8x8_avx2);
+ 
+         p.pu[LUMA_64x16].satd = PFX(pixel_satd_64x16_avx2);
+         p.pu[LUMA_64x32].satd = PFX(pixel_satd_64x32_avx2);
+@@ -2364,6 +2372,7 @@ void setupAssemblyPrimitives(EncoderPrimitives &p, int cpuMask) // Main10
+     }
+     if (cpuMask & X265_CPU_AVX512)
+     {
++        p.pu[LUMA_8x8].sad_x4 = PFX(pixel_sad_x4_8x8_avx512);
+         p.cu[BLOCK_16x16].var = PFX(pixel_var_16x16_avx512);
+         p.cu[BLOCK_32x32].calcresidual[NONALIGNED] = PFX(getResidual32_avx512);
+         p.cu[BLOCK_32x32].calcresidual[ALIGNED] = PFX(getResidual_aligned32_avx512);
+@@ -3189,6 +3198,14 @@ void setupAssemblyPrimitives(EncoderPrimitives &p, int cpuMask) // Main10
+         p.cu[BLOCK_8x8].psyRdoQuant = PFX(psyRdoQuant8_avx512);
+         p.cu[BLOCK_16x16].psyRdoQuant = PFX(psyRdoQuant16_avx512);
+         p.cu[BLOCK_32x32].psyRdoQuant = PFX(psyRdoQuant32_avx512);
++        p.cu[BLOCK_4x4].nonPsyRdoQuantAll = PFX(nonPsyRdoQuantAll4_avx512);
++        p.cu[BLOCK_8x8].nonPsyRdoQuantAll = PFX(nonPsyRdoQuantAll8_avx512);
++        p.cu[BLOCK_16x16].nonPsyRdoQuantAll = PFX(nonPsyRdoQuantAll16_avx512);
++        p.cu[BLOCK_32x32].nonPsyRdoQuantAll = PFX(nonPsyRdoQuantAll32_avx512);
++        p.cu[BLOCK_4x4].psyRdoQuantAll = PFX(psyRdoQuantAll4_avx512);
++        p.cu[BLOCK_8x8].psyRdoQuantAll = PFX(psyRdoQuantAll8_avx512);
++        p.cu[BLOCK_16x16].psyRdoQuantAll = PFX(psyRdoQuantAll16_avx512);
++        p.cu[BLOCK_32x32].psyRdoQuantAll = PFX(psyRdoQuantAll32_avx512);
+ 
+         p.cu[BLOCK_32x32].sse_ss = (pixel_sse_ss_t)PFX(pixel_ssd_32x32_avx512);
+         p.cu[BLOCK_64x64].sse_ss = (pixel_sse_ss_t)PFX(pixel_ssd_64x64_avx512);
+@@ -3730,6 +3747,12 @@ void setupAssemblyPrimitives(EncoderPrimitives &p, int cpuMask) // Main
+ #if X86_64
+     if (cpuMask & X265_CPU_AVX2)
+     {
++#if X86_64
++        p.cu[BLOCK_4x4].psyRdoQuantAll = PFX(psyRdoQuantAll4_avx2);
++        p.cu[BLOCK_8x8].psyRdoQuantAll = PFX(psyRdoQuantAll8_avx2);
++        p.cu[BLOCK_16x16].psyRdoQuantAll = PFX(psyRdoQuantAll16_avx2);
++        p.cu[BLOCK_32x32].psyRdoQuantAll = PFX(psyRdoQuantAll32_avx2);
++#endif
+         p.cu[BLOCK_16x16].sse_ss = (pixel_sse_ss_t)PFX(pixel_ssd_ss_16x16_avx2);
+         p.cu[BLOCK_32x32].sse_ss = (pixel_sse_ss_t)PFX(pixel_ssd_ss_32x32_avx2);
+         p.cu[BLOCK_64x64].sse_ss = (pixel_sse_ss_t)PFX(pixel_ssd_ss_64x64_avx2);
+@@ -5445,6 +5468,14 @@ void setupAssemblyPrimitives(EncoderPrimitives &p, int cpuMask) // Main
+         p.cu[BLOCK_8x8].psyRdoQuant = PFX(psyRdoQuant8_avx512);
+         p.cu[BLOCK_16x16].psyRdoQuant = PFX(psyRdoQuant16_avx512);
+         p.cu[BLOCK_32x32].psyRdoQuant = PFX(psyRdoQuant32_avx512);
++        p.cu[BLOCK_4x4].nonPsyRdoQuantAll = PFX(nonPsyRdoQuantAll4_avx512);
++        p.cu[BLOCK_8x8].nonPsyRdoQuantAll = PFX(nonPsyRdoQuantAll8_avx512);
++        p.cu[BLOCK_16x16].nonPsyRdoQuantAll = PFX(nonPsyRdoQuantAll16_avx512);
++        p.cu[BLOCK_32x32].nonPsyRdoQuantAll = PFX(nonPsyRdoQuantAll32_avx512);
++        p.cu[BLOCK_4x4].psyRdoQuantAll = PFX(psyRdoQuantAll4_avx512);
++        p.cu[BLOCK_8x8].psyRdoQuantAll = PFX(psyRdoQuantAll8_avx512);
++        p.cu[BLOCK_16x16].psyRdoQuantAll = PFX(psyRdoQuantAll16_avx512);
++        p.cu[BLOCK_32x32].psyRdoQuantAll = PFX(psyRdoQuantAll32_avx512);
+         p.pu[LUMA_32x8].satd = PFX(pixel_satd_32x8_avx512);
+         p.pu[LUMA_32x16].satd = PFX(pixel_satd_32x16_avx512);
+         p.pu[LUMA_32x24].satd = PFX(pixel_satd_32x24_avx512);
+diff --git a/source/common/x86/dct8.asm b/source/common/x86/dct8.asm
+index 7efe238..2a6aaac 100644
+--- a/source/common/x86/dct8.asm
++++ b/source/common/x86/dct8.asm
+@@ -583,6 +583,10 @@ cextern trans8_shuf
+     %define     RDO_MAX_8           1
+     %define     RDO_MAX_16          0
+     %define     RDO_MAX_32          0
++    %define     RDO_SCALE_4         13
++    %define     RDO_SCALE_8         15
++    %define     RDO_SCALE_16        17
++    %define     RDO_SCALE_32        19
+ %elif BIT_DEPTH == 10
+     %define     DCT4_SHIFT          3
+     %define     DCT4_ROUND          4
+@@ -596,6 +600,10 @@ cextern trans8_shuf
+     %define     RDO_MAX_8           5
+     %define     RDO_MAX_16          3
+     %define     RDO_MAX_32          1
++    %define     RDO_SCALE_4         9
++    %define     RDO_SCALE_8         11
++    %define     RDO_SCALE_16        13
++    %define     RDO_SCALE_32        15
+ %elif BIT_DEPTH == 8
+     %define     DCT4_SHIFT          1
+     %define     DCT4_ROUND          1
+@@ -609,6 +617,10 @@ cextern trans8_shuf
+     %define     RDO_MAX_8           9
+     %define     RDO_MAX_16          7
+     %define     RDO_MAX_32          5
++    %define     RDO_SCALE_4         5
++    %define     RDO_SCALE_8         7
++    %define     RDO_SCALE_16        9
++    %define     RDO_SCALE_32        11
+ %else
+     %error Unsupported BIT_DEPTH!
+ %endif
+@@ -6367,6 +6379,185 @@ cglobal idct4, 3, 4, 6
+     movhps          [r1 + r3], xm1
+     RET
+ 
++%if ARCH_X86_64
++%macro PSY_RDO_QUANT_ALL_AVX2 3
++%if WIN64
++    mov             r5,         r5m
++%endif
++    ; Split the scale into a signed 32-bit low part and its high correction.
++    mov             r6,         [r5]
++    movsxd          r5,         r6d
++    sub             r6,         r5
++    sar             r6,         32
++    movd            xm6,        r5d
++    movd            xm7,        r6d
++    vpbroadcastd    m6,         xm6
++    vpbroadcastd    m7,         xm7
++    mov             r6d,        %1
++    pxor            m4,         m4
++    pxor            m8,         m8
++.loop:
++    pmovsxwq        m0,         [r0]
++    pmovsxwq        m1,         [r1]
++    psubq           m1,         m0
++    pmuldq          m2,         m0, m0
++    psllq           m2,         %2
++
++    ; Multiply four signed prediction coefficients by the full 64-bit scale.
++    pmuldq          m3,         m1, m6
++    pmuldq          m5,         m1, m7
++    psllq           m5,         32
++    paddq           m3,         m5
++%if %3 > 0
++    pcmpgtq         m5,         m8, m3
++    psrlq           m3,         %3
++    psllq           m5,         64 - %3
++    por             m3,         m5
++%endif
++    psubq           m2,         m3
++    paddq           m4,         m2
++    movu            [r2],       m2
++    add             r0,         8
++    add             r1,         8
++    add             r2,         32
++    dec             r6d
++    jnz             .loop
++
++    vextracti128    xm2,        m4, 1
++    paddq           xm4,        xm2
++    punpckhqdq      xm2,        xm4, xm4
++    paddq           xm4,        xm2
++    movq            xm0,        [r3]
++    movq            xm1,        [r4]
++    paddq           xm0,        xm4
++    paddq           xm1,        xm4
++    movq            [r3],       xm0
++    movq            [r4],       xm1
++    RET
++%endmacro
++
++INIT_YMM avx2
++cglobal psyRdoQuantAll4, 6, 7, 9
++    PSY_RDO_QUANT_ALL_AVX2 4, RDO_SCALE_4, RDO_MAX_4
++
++INIT_YMM avx2
++cglobal psyRdoQuantAll8, 6, 7, 9
++    PSY_RDO_QUANT_ALL_AVX2 16, RDO_SCALE_8, RDO_MAX_8
++
++INIT_YMM avx2
++cglobal psyRdoQuantAll16, 6, 7, 9
++    PSY_RDO_QUANT_ALL_AVX2 64, RDO_SCALE_16, RDO_MAX_16
++
++INIT_YMM avx2
++cglobal psyRdoQuantAll32, 6, 7, 9
++    PSY_RDO_QUANT_ALL_AVX2 256, RDO_SCALE_32, RDO_MAX_32
++%endif
++
++%macro NONPSY_RDO_QUANT_ALL 2
++    mov             r4d,        %1
++    vpxor           m3,         m3
++    vpxor           m4,         m4
++.loop:
++    vpmovsxwq       m1,         [r0]
++    vpmullq         m1,         m1
++    vpsllq          m1,         %2
++    paddq           m4,         m1
++    movu            [r1],       m1
++    add             r0,         16
++    add             r1,         64
++    dec             r4d
++    jnz             .loop
++
++    vextracti32x8  ym2,         m4, 1
++    paddq          ym4,         ym2
++    vextracti32x4  xm2,         m4, 1
++    paddq          xm4,         xm2
++    punpckhqdq     xm2,         xm4, xm3
++    paddq          xm4,         xm2
++    movq           xm6,         [r2]
++    movq           xm7,         [r3]
++    paddq          xm6,         xm4
++    paddq          xm7,         xm4
++    movq           [r2],        xm6
++    movq           [r3],        xm7
++    RET
++%endmacro
++
++INIT_ZMM avx512
++cglobal nonPsyRdoQuantAll4, 4, 5, 8
++    NONPSY_RDO_QUANT_ALL 2, RDO_SCALE_4
++
++INIT_ZMM avx512
++cglobal nonPsyRdoQuantAll8, 4, 5, 8
++    NONPSY_RDO_QUANT_ALL 8, RDO_SCALE_8
++
++INIT_ZMM avx512
++cglobal nonPsyRdoQuantAll16, 4, 5, 8
++    NONPSY_RDO_QUANT_ALL 32, RDO_SCALE_16
++
++INIT_ZMM avx512
++cglobal nonPsyRdoQuantAll32, 4, 5, 8
++    NONPSY_RDO_QUANT_ALL 128, RDO_SCALE_32
++
++%macro PSY_RDO_QUANT_ALL 3
++%if WIN64
++    mov             r5,         r5m
++%endif
++    mov             r6d,        %1
++    vpbroadcastq    m12,        [r5]
++    vpxor           m3,         m3
++    vpxor           m4,         m4
++.loop:
++    vpmovsxwq       m6,         [r0]
++    vpmovsxwq       m7,         [r1]
++    psubq           m7,         m6
++
++    vpmullq         m8,         m6, m6
++    vpsllq          m8,         %2
++
++    vpmullq         m9,         m7, m12
++    vpsraq          m9,         %3
++
++    psubq           m8,         m9
++    paddq           m4,         m8
++    movu            [r2],       m8
++    add             r0,         16
++    add             r1,         16
++    add             r2,         64
++    dec             r6d
++    jnz             .loop
++
++    vextracti32x8  ym2,         m4, 1
++    paddq          ym4,         ym2
++    vextracti32x4  xm2,         m4, 1
++    paddq          xm4,         xm2
++    punpckhqdq     xm2,         xm4, xm3
++    paddq          xm4,         xm2
++    movq           xm0,         [r3]
++    movq           xm1,         [r4]
++    paddq          xm0,         xm4
++    paddq          xm1,         xm4
++    movq           [r3],        xm0
++    movq           [r4],        xm1
++    RET
++%endmacro
++
++INIT_ZMM avx512
++cglobal psyRdoQuantAll4, 6, 7, 13
++    PSY_RDO_QUANT_ALL 2, RDO_SCALE_4, RDO_MAX_4
++
++INIT_ZMM avx512
++cglobal psyRdoQuantAll8, 6, 7, 13
++    PSY_RDO_QUANT_ALL 8, RDO_SCALE_8, RDO_MAX_8
++
++INIT_ZMM avx512
++cglobal psyRdoQuantAll16, 6, 7, 13
++    PSY_RDO_QUANT_ALL 32, RDO_SCALE_16, RDO_MAX_16
++
++INIT_ZMM avx512
++cglobal psyRdoQuantAll32, 6, 7, 13
++    PSY_RDO_QUANT_ALL 128, RDO_SCALE_32, RDO_MAX_32
++
+ ;static void nonPsyRdoQuant_c(int16_t *m_resiDctCoeff, int64_t *costUncoded, int64_t *totalUncodedCost, int64_t *totalRdCost, uint32_t blkPos)
+ ;{
+ ;    const int transformShift = MAX_TR_DYNAMIC_RANGE - X265_DEPTH - log2TrSize; /* Represents scaling through forward transform */
+diff --git a/source/common/x86/dct8.h b/source/common/x86/dct8.h
+index 3e743e3..74103a7 100644
+--- a/source/common/x86/dct8.h
++++ b/source/common/x86/dct8.h
+@@ -39,6 +39,9 @@ FUNCDEF_TU_S2(void, psyRdoQuant, avx512, int16_t* m_resiDctCoeff, int16_t* m_fen
+ FUNCDEF_TU_S2(void, nonPsyRdoQuant, avx2, int16_t *m_resiDctCoeff, int64_t *costUncoded, int64_t *totalUncodedCost, int64_t *totalRdCost, uint32_t blkPos);
+ FUNCDEF_TU_S2(void, psyRdoQuant_1p, avx2, int16_t* m_resiDctCoeff,  int64_t* costUncoded, int64_t* totalUncodedCost, int64_t* totalRdCost,  uint32_t blkPos);
+ FUNCDEF_TU_S2(void, psyRdoQuant_2p, avx2, int16_t* m_resiDctCoeff, int16_t* m_fencDctCoeff, int64_t* costUncoded, int64_t* totalUncodedCost, int64_t* totalRdCost, int64_t *psyScale, uint32_t blkPos);
++FUNCDEF_TU_S2(void, nonPsyRdoQuantAll, avx512, const int16_t *m_resiDctCoeff, int64_t *costUncoded, int64_t *totalUncodedCost, int64_t *totalRdCost);
++FUNCDEF_TU_S2(void, psyRdoQuantAll, avx2, const int16_t *m_resiDctCoeff, const int16_t *m_fencDctCoeff, int64_t *costUncoded, int64_t *totalUncodedCost, int64_t *totalRdCost, const int64_t *psyScale);
++FUNCDEF_TU_S2(void, psyRdoQuantAll, avx512, const int16_t *m_resiDctCoeff, const int16_t *m_fencDctCoeff, int64_t *costUncoded, int64_t *totalUncodedCost, int64_t *totalRdCost, const int64_t *psyScale);
+ 
+ void PFX(dst4_ssse3)(const int16_t* src, int16_t* dst, intptr_t srcStride);
+ void PFX(dst4_sse2)(const int16_t* src, int16_t* dst, intptr_t srcStride);
+diff --git a/source/common/x86/pixel-util8.asm b/source/common/x86/pixel-util8.asm
+index 2033f5a..5bea3b7 100644
+--- a/source/common/x86/pixel-util8.asm
++++ b/source/common/x86/pixel-util8.asm
+@@ -1281,97 +1281,35 @@ cglobal nquant, 3,5,7
+     RET
+ %if ARCH_X86_64 == 1
+ INIT_ZMM avx512
+-cglobal nquant, 3,5,22
+-%if UNIX64 == 0
+-    vpbroadcastd m4, r4m
+-%else ; Mac
+-    movd         xm4, r4m
+-    vpbroadcastd  m4, xm4
+-%endif
+-
+-    vbroadcasti32x8  m6, [pw_1]
+-    mov         r4d, r5m
+-    pxor         m5, m5
+-    movd        xm3, r3m
+-    sub         r4d, 16
+-    je          .coeff16
+-    add         r4d, 16
+-    shr         r4d, 5
+-    jmp         .loop
+-
+-.coeff16:
+-    pmovsxwd         m16, [r0]
+-    pabsd            m17, m16
+-    pmulld           m17, [r1]
+-    paddd            m17, m4
+-    psrad            m17, xm3
+-
+-    vextracti64x4   ym19,  m17, 1
+-    vextracti64x4   ym20,  m16, 1
+-    psignd          ym17, ym16
+-    psignd          ym19, ym20
+-    packssdw        ym17, ym19
+-    vpermq          ym17, ym17, q3120
+-    pabsw           ym17, ym17
+-    movu            [r2], ym17
+-    pminuw          ym17, ym6
+-    paddw           ym5,  ym17
+-    pxor            m0,    m0
+-    psadbw          ym5,  ym0
+-    vextracti128    xm0,  ym5, 1
+-    paddd           xm5,  xm0
+-    pshufd          xm0,  xm5, 2
+-    paddd           xm5,  xm0
+-    movd            eax,  xm5
+-    RET
++cglobal nquant, 3,6,5
++    movd             xm3, r3m
++    vpbroadcastd      m4, r4m
++    mov              r4d, r5m
++    xor              r3d, r3d
+ 
+ .loop:
+-    pmovsxwd         m16,  [r0]
+-    pabsd            m17,  m16
+-    pmulld           m17,  [r1]
+-    paddd            m17,  m4
+-    psrad            m17,  xm3
+-    vextracti64x4   ym19,  m17, 1
+-    vextracti64x4   ym20,  m16, 1
+-    psignd          ym17, ym16
+-    psignd          ym19, ym20
+-    packssdw        ym17, ym19
+-
+-    pmovsxwd         m16, [r0 + mmsize/2]
+-    pabsd            m18, m16
+-    pmulld           m18, [r1 + mmsize]
+-    paddd            m18,  m4
+-    psrad            m18, xm3
+-    vextracti64x4   ym21,  m18, 1
+-    vextracti64x4   ym20,  m16, 1
+-    psignd          ym18, ym16
+-    psignd          ym21, ym20
+-    packssdw        ym18, ym21
+-    vinserti64x4     m17,  m17, ym18, 1
+-    vpermq           m17,  m17, q3120
+-
+-    pabsw            m17, m17
+-    movu            [r2], m17
+-
+-    add               r0, mmsize
+-    add               r1, mmsize * 2
+-    add               r2, mmsize
+-
+-    pminuw           m17,  m6
+-    paddw             m5, m17
+-
+-    dec         r4d
+-    jnz         .loop
+-
+-    pxor             m0,  m0
+-    psadbw           m5,  m0
+-    vextracti32x8   ym1,  m5, 1
+-    paddd           ym5, ym1
+-    vextracti64x2   xm1,  m5, 1
+-    paddd           xm5, xm1
+-    pshufd          xm1, xm5, 2
+-    paddd           xm5, xm1
+-    movd            eax, xm5
++    pmovsxwd          m0, [r0]
++    pabsd             m1, m0
++    pmulld            m1, [r1]
++    paddd             m1, m4
++    psrad             m1, xm3
++    psrad             m0, 31
++    pxor              m1, m0
++    psubd             m1, m0
++    vpmovsdw         ym1, m1
++    pabsw            ym1, ym1
++    movu            [r2], ym1
++    vptestmw          k1, ym1, ym1
++    kmovw            r5d, k1
++    popcnt           r5d, r5d
++    add              r3d, r5d
++
++    add               r0, 32
++    add               r1, 64
++    add               r2, 32
++    sub              r4d, 16
++    jnz            .loop
++    mov              eax, r3d
+     RET
+ %endif ; ARCH_X86_64 == 1
+ 
+@@ -8252,12 +8190,8 @@ cglobal scanPosLast, 7,11,6
+     pmovmskb    r6d, m2
+     mov         [r3 + r9 * 2], r6w
+ 
+-    ; get non-zero number, POPCNT is faster
+-    pabsb       m2, m2
+-    psadbw      m2, m4
+-    movhlps     m3, m2
+-    paddd       m2, m3
+-    movd        r6d, m2
++    ; Count the nonzero flags already extracted above.
++    popcnt      r6d, r6d
+     mov         [r4 + r9], r6b
+ 
+     inc         r9d
+diff --git a/source/common/x86/sad16-a.asm b/source/common/x86/sad16-a.asm
+index 09d11de..fcbbcde 100644
+--- a/source/common/x86/sad16-a.asm
++++ b/source/common/x86/sad16-a.asm
+@@ -2120,6 +2120,117 @@ SAD_X 4, 64, 32
+ SAD_X 4, 64, 48
+ SAD_X 4, 64, 64
+ 
++INIT_YMM avx2
++cglobal pixel_sad_8x8, 4, 4, 5
++    FIX_STRIDES r1, r3
++    pxor            m0, m0
++    mova            m4, [pw_1]
++
++%rep 4
++    movu           xm1, [r0]
++    vinserti128     m1, m1, [r0 + r1], 1
++    movu           xm2, [r2]
++    vinserti128     m2, m2, [r2 + r3], 1
++    psubw           m1, m2
++    pabsw           m1, m1
++    pmaddwd         m1, m4
++    paddd           m0, m1
++
++    lea             r0, [r0 + 2 * r1]
++    lea             r2, [r2 + 2 * r3]
++%endrep
++
++    vextracti128   xm1, m0, 1
++    paddd          xm0, xm1
++    phaddd         xm0, xm0
++    phaddd         xm0, xm0
++    movd            eax, xm0
++    RET
++
++INIT_YMM avx2
++cglobal pixel_sad_x4_8x8, 7, 7, 8
++    FIX_STRIDES r5
++    pxor            m0, m0
++    pxor            m1, m1
++    mova            m7, [pw_1]
++
++%rep 8
++    vbroadcasti128  m2, [r0]
++
++    movu           xm3, [r1]
++    vinserti128     m3, m3, [r2], 1
++    movu           xm4, [r3]
++    vinserti128     m4, m4, [r4], 1
++
++    psubw           m3, m2
++    psubw           m4, m2
++    pabsw           m3, m3
++    pabsw           m4, m4
++    pmaddwd         m3, m7
++    pmaddwd         m4, m7
++    paddd           m0, m3
++    paddd           m1, m4
++
++    add             r0, FENC_STRIDEB
++    add             r1, r5
++    add             r2, r5
++    add             r3, r5
++    add             r4, r5
++%endrep
++
++    vextracti128   xm2, m0, 1
++    vextracti128   xm3, m1, 1
++    phaddd         xm0, xm0
++    phaddd         xm1, xm1
++    phaddd         xm2, xm2
++    phaddd         xm3, xm3
++    phaddd         xm0, xm0
++    phaddd         xm1, xm1
++    phaddd         xm2, xm2
++    phaddd         xm3, xm3
++    movd       [r6 + 0], xm0
++    movd       [r6 + 4], xm2
++    movd       [r6 + 8], xm1
++    movd      [r6 + 12], xm3
++    RET
++
++INIT_ZMM avx512
++cglobal pixel_sad_x4_8x8, 7, 7, 5
++    FIX_STRIDES r5
++    pxor            m0, m0
++    vbroadcasti32x8 m4, [pw_1]
++
++%rep 8
++    vbroadcasti32x4 m1, [r0]
++    movu           xm2, [r1]
++    vinserti32x4    m2, m2, [r2], 1
++    vinserti32x4    m2, m2, [r3], 2
++    vinserti32x4    m2, m2, [r4], 3
++    psubw           m2, m1
++    pabsw           m2, m2
++    pmaddwd         m2, m4
++    paddd           m0, m2
++
++    add             r0, FENC_STRIDEB
++    add             r1, r5
++    add             r2, r5
++    add             r3, r5
++    add             r4, r5
++%endrep
++
++    pshufd          m1, m0, q1032
++    paddd           m0, m1
++    pshufd          m1, m0, q2301
++    paddd           m0, m1
++    movd       [r6 + 0], xm0
++    vextracti32x4  xm1, m0, 1
++    movd       [r6 + 4], xm1
++    vextracti32x4  xm1, m0, 2
++    movd       [r6 + 8], xm1
++    vextracti32x4  xm1, m0, 3
++    movd      [r6 + 12], xm1
++    RET
++
+ ;============================
+ ; SAD x3/x4 avx512 code start
+ ;============================
+diff --git a/source/encoder/encoder.cpp b/source/encoder/encoder.cpp
+index b20a0b1..145e4e4 100644
+--- a/source/encoder/encoder.cpp
++++ b/source/encoder/encoder.cpp
+@@ -754,7 +754,6 @@ int Encoder::setAnalysisDataAfterZScan(x265_analysis_data *analysis_data, Frame*
+                 memcpy(&(intraData)->depth[cuPos], &(srcIntraData)->depth[mbIndex * 16], 16);
+                 memcpy(&(intraData)->chromaModes[cuPos], &(srcIntraData)->chromaModes[mbIndex * 16], 16);
+                 memcpy(&(intraData)->partSizes[cuPos], &(srcIntraData)->partSizes[mbIndex * 16], 16);
+-                memcpy(&(intraData)->partSizes[cuPos], &(srcIntraData)->partSizes[mbIndex * 16], 16);
+             }
+         }
+         memcpy(&(intraData)->modes, (srcIntraData)->modes, curFrame->m_analysisData.numPartitions * analysis_data->numCUsInFrame);
+@@ -851,7 +850,6 @@ int Encoder::setAnalysisData(x265_analysis_data *analysis_data, int poc, uint32_
+                     memset(&(currIntraData)->depth[count], (intraData)->depth[d], bytes);
+                     memset(&(currIntraData)->chromaModes[count], (intraData)->chromaModes[d], bytes);
+                     memset(&(currIntraData)->partSizes[count], (intraData)->partSizes[d], bytes);
+-                    memset(&(currIntraData)->partSizes[count], (intraData)->partSizes[d], bytes);
+                     count += bytes;
+                 }
+                 memcpy(&(currIntraData)->modes, (intraData)->modes, curFrame->m_analysisData.numPartitions * analysis_data->numCUsInFrame);
+diff --git a/source/encoder/entropy.cpp b/source/encoder/entropy.cpp
+index 0671da4..b3ee32f 100644
+--- a/source/encoder/entropy.cpp
++++ b/source/encoder/entropy.cpp
+@@ -1378,17 +1378,17 @@ void Entropy::encodeTransform(const CUData& cu, uint32_t absPartIdx, uint32_t cu
+     }
+ 
+     uint32_t absPartIdxC = bSmallChroma ? absPartIdx & 0xFC : absPartIdx;
++    uint32_t cbfY = cu.getCbf(absPartIdx, TEXT_LUMA, curDepth);
++    uint32_t cbfU = cu.getCbf(absPartIdxC, TEXT_CHROMA_U, curDepth);
++    uint32_t cbfV = cu.getCbf(absPartIdxC, TEXT_CHROMA_V, curDepth);
+ 
+-    if (cu.isInter(absPartIdxC) && !curDepth && !cu.getCbf(absPartIdxC, TEXT_CHROMA_U, 0) && !cu.getCbf(absPartIdxC, TEXT_CHROMA_V, 0))
++    if (cu.isInter(absPartIdxC) && !curDepth && !cbfU && !cbfV)
+     {
+         X265_CHECK(cu.getCbf(absPartIdxC, TEXT_LUMA, 0), "CBF should have been set\n");
+     }
+     else
+-        codeQtCbfLuma(cu.getCbf(absPartIdx, TEXT_LUMA, curDepth), curDepth);
++        codeQtCbfLuma(cbfY, curDepth);
+ 
+-    uint32_t cbfY = cu.getCbf(absPartIdx, TEXT_LUMA, curDepth);
+-    uint32_t cbfU = cu.getCbf(absPartIdxC, TEXT_CHROMA_U, curDepth);
+-    uint32_t cbfV = cu.getCbf(absPartIdxC, TEXT_CHROMA_V, curDepth);
+     if (!(cbfY || cbfU || cbfV))
+         return;
+ 
+@@ -1602,9 +1602,10 @@ void Entropy::codeCoeff(const CUData& cu, uint32_t absPartIdx, bool& bCodeDQP, c
+ {
+     if (!cu.isIntra(absPartIdx))
+     {
++        bool rootCbf = cu.getQtRootCbf(absPartIdx);
+         if (!(cu.m_mergeFlag[absPartIdx] && cu.m_partSize[absPartIdx] == SIZE_2Nx2N))
+-            codeQtRootCbf(cu.getQtRootCbf(absPartIdx));
+-        if (!cu.getQtRootCbf(absPartIdx))
++            codeQtRootCbf(rootCbf);
++        if (!rootCbf)
+             return;
+     }
+ 
+diff --git a/source/encoder/search.cpp b/source/encoder/search.cpp
+index 451e698..8f7ea52 100644
+--- a/source/encoder/search.cpp
++++ b/source/encoder/search.cpp
+@@ -643,7 +643,7 @@ void Search::codeCoeffQTChroma(const CUData& cu, uint32_t tuDepth, uint32_t absP
+     }
+ }
+ 
+-void Search::codeIntraLumaQT(Mode& mode, const CUGeom& cuGeom, uint32_t tuDepth, uint32_t absPartIdx, bool bAllowSplit, Cost& outCost, const uint32_t depthRange[2])
++void Search::codeIntraLumaQT(Mode& mode, const CUGeom& cuGeom, uint32_t tuDepth, uint32_t absPartIdx, bool bAllowSplit, bool bUseCachedIntraData, const IntraLumaQTCache* fullResult, Cost& outCost, const uint32_t depthRange[2])
+ {
+     CUData& cu = mode.cu;
+     uint32_t fullDepth  = cuGeom.depth + tuDepth;
+@@ -667,7 +667,26 @@ void Search::codeIntraLumaQT(Mode& mode, const CUGeom& cuGeom, uint32_t tuDepth,
+     pixel*   reconQt = m_rqt[qtLayer].reconQtYuv.getLumaAddr(absPartIdx);
+     uint32_t reconQtStride = m_rqt[qtLayer].reconQtYuv.m_size;
+ 
+-    if (mightNotSplit)
++    if (fullResult)
++    {
++        X265_CHECK(mightNotSplit && bUseCachedIntraData, "invalid cached intra TU\n");
++
++        if (mightSplit)
++            m_entropyCoder.store(m_rqt[fullDepth].rqtRoot);
++
++        uint32_t lumaPredMode = cu.m_lumaIntraDir[absPartIdx];
++        pixel* pred = mode.predYuv.getLumaAddr(absPartIdx);
++        uint32_t stride = mode.fencYuv->m_size;
++        predIntraLumaAng(lumaPredMode, pred, stride, log2TrSize);
++
++        bCBF = fullResult->cbf;
++        cu.setTransformSkipSubParts(0, TEXT_LUMA, absPartIdx, fullDepth);
++        cu.setTUDepthSubParts(tuDepth, absPartIdx, fullDepth);
++        cu.setCbfSubParts(bCBF, TEXT_LUMA, absPartIdx, fullDepth);
++        fullCost = fullResult->cost;
++        m_entropyCoder.load(mode.contexts);
++    }
++    else if (mightNotSplit)
+     {
+         if (mightSplit)
+             m_entropyCoder.store(m_rqt[fullDepth].rqtRoot);
+@@ -677,11 +696,13 @@ void Search::codeIntraLumaQT(Mode& mode, const CUGeom& cuGeom, uint32_t tuDepth,
+         int16_t* residual = m_rqt[cuGeom.depth].tmpResiYuv.getLumaAddr(absPartIdx);
+         uint32_t stride   = mode.fencYuv->m_size;
+ 
+-        // init availability pattern
+         uint32_t lumaPredMode = cu.m_lumaIntraDir[absPartIdx];
+-        IntraNeighbors intraNeighbors;
+-        initIntraNeighbors(cu, absPartIdx, tuDepth, true, &intraNeighbors);
+-        initAdiPattern(cu, cuGeom, absPartIdx, intraNeighbors, lumaPredMode);
++        if (!bUseCachedIntraData)
++        {
++            IntraNeighbors intraNeighbors;
++            initIntraNeighbors(cu, absPartIdx, tuDepth, true, &intraNeighbors);
++            initAdiPattern(cu, cuGeom, absPartIdx, intraNeighbors, lumaPredMode);
++        }
+ 
+         // get prediction signal
+         predIntraLumaAng(lumaPredMode, pred, stride, log2TrSize);
+@@ -693,7 +714,7 @@ void Search::codeIntraLumaQT(Mode& mode, const CUGeom& cuGeom, uint32_t tuDepth,
+         coeff_t* coeffY       = m_rqt[qtLayer].coeffRQT[0] + coeffOffsetY;
+ 
+         // store original entropy coding status
+-        if (bEnableRDOQ)
++        if (bEnableRDOQ && !bUseCachedIntraData)
+             m_entropyCoder.estBit(m_entropyCoder.m_estBitsSbac, log2TrSize, true);
+         primitives.cu[sizeIdx].calcresidual[stride % 64 == 0](fenc, pred, residual, stride);
+ 
+@@ -793,9 +814,9 @@ void Search::codeIntraLumaQT(Mode& mode, const CUGeom& cuGeom, uint32_t tuDepth,
+         for (uint32_t qIdx = 0, qPartIdx = absPartIdx; qIdx < 4; ++qIdx, qPartIdx += qNumParts)
+         {
+             if (checkTransformSkip)
+-                codeIntraLumaTSkip(mode, cuGeom, tuDepth + 1, qPartIdx, splitCost);
++                codeIntraLumaTSkip(mode, cuGeom, tuDepth + 1, qPartIdx, false, splitCost);
+             else
+-                codeIntraLumaQT(mode, cuGeom, tuDepth + 1, qPartIdx, bAllowSplit, splitCost, depthRange);
++                codeIntraLumaQT(mode, cuGeom, tuDepth + 1, qPartIdx, bAllowSplit, false, NULL, splitCost, depthRange);
+ 
+             cbf |= cu.getCbf(qPartIdx, TEXT_LUMA, tuDepth + 1);
+         }
+@@ -840,7 +861,13 @@ void Search::codeIntraLumaQT(Mode& mode, const CUGeom& cuGeom, uint32_t tuDepth,
+     PicYuv*  reconPic = m_frame->m_reconPic[0];
+     pixel*   picReconY = reconPic->getLumaAddr(cu.m_cuAddr, cuGeom.absPartIdx + absPartIdx);
+     intptr_t picStride = reconPic->m_stride;
+-    primitives.cu[sizeIdx].copy_pp(picReconY, picStride, reconQt, reconQtStride);
++    if (fullResult)
++    {
++        const pixel* cachedRecon = mode.reconYuv.getLumaAddr(absPartIdx);
++        primitives.cu[sizeIdx].copy_pp(picReconY, picStride, cachedRecon, mode.reconYuv.m_size);
++    }
++    else
++        primitives.cu[sizeIdx].copy_pp(picReconY, picStride, reconQt, reconQtStride);
+ 
+     outCost.rdcost     += fullCost.rdcost;
+     outCost.distortion += fullCost.distortion;
+@@ -848,7 +875,7 @@ void Search::codeIntraLumaQT(Mode& mode, const CUGeom& cuGeom, uint32_t tuDepth,
+     outCost.energy     += fullCost.energy;
+ }
+ 
+-void Search::codeIntraLumaTSkip(Mode& mode, const CUGeom& cuGeom, uint32_t tuDepth, uint32_t absPartIdx, Cost& outCost)
++void Search::codeIntraLumaTSkip(Mode& mode, const CUGeom& cuGeom, uint32_t tuDepth, uint32_t absPartIdx, bool bUseCachedIntraData, Cost& outCost)
+ {
+     uint32_t fullDepth = cuGeom.depth + tuDepth;
+     uint32_t log2TrSize = cuGeom.log2CUSize - tuDepth;
+@@ -872,11 +899,13 @@ void Search::codeIntraLumaTSkip(Mode& mode, const CUGeom& cuGeom, uint32_t tuDep
+     uint32_t stride = fencYuv->m_size;
+     uint32_t sizeIdx = log2TrSize - 2;
+ 
+-    // init availability pattern
+     uint32_t lumaPredMode = cu.m_lumaIntraDir[absPartIdx];
+-    IntraNeighbors intraNeighbors;
+-    initIntraNeighbors(cu, absPartIdx, tuDepth, true, &intraNeighbors);
+-    initAdiPattern(cu, cuGeom, absPartIdx, intraNeighbors, lumaPredMode);
++    if (!bUseCachedIntraData)
++    {
++        IntraNeighbors intraNeighbors;
++        initIntraNeighbors(cu, absPartIdx, tuDepth, true, &intraNeighbors);
++        initAdiPattern(cu, cuGeom, absPartIdx, intraNeighbors, lumaPredMode);
++    }
+ 
+     // get prediction signal
+     predIntraLumaAng(lumaPredMode, pred, stride, log2TrSize);
+@@ -892,7 +921,7 @@ void Search::codeIntraLumaTSkip(Mode& mode, const CUGeom& cuGeom, uint32_t tuDep
+     // store original entropy coding status
+     m_entropyCoder.store(m_rqt[fullDepth].rqtRoot);
+ 
+-    if (bEnableRDOQ)
++    if (bEnableRDOQ && !bUseCachedIntraData)
+         m_entropyCoder.estBit(m_entropyCoder.m_estBitsSbac, log2TrSize, true);
+ 
+     int checkTransformSkip = 1;
+@@ -1813,7 +1842,7 @@ void Search::encodeIntraInInter(Mode& intraMode, const CUGeom& cuGeom)
+     m_entropyCoder.load(m_rqt[cuGeom.depth].cur);
+ 
+     Cost icosts;
+-    codeIntraLumaQT(intraMode, cuGeom, 0, 0, false, icosts, tuDepthRange);
++    codeIntraLumaQT(intraMode, cuGeom, 0, 0, false, false, NULL, icosts, tuDepthRange);
+     extractIntraResultQT(cu, *reconYuv, 0, 0);
+ 
+     intraMode.lumaDistortion = icosts.distortion;
+@@ -1875,6 +1904,9 @@ sse_t Search::estIntraPredQT(Mode &intraMode, const CUGeom& cuGeom, const uint32
+     for (uint32_t puIdx = 0; puIdx < numPU; puIdx++, absPartIdx += qNumParts)
+     {
+         uint32_t bmode = 0;
++        bool bUseCachedIntraData = false;
++        bool bBestFullResult = false;
++        IntraLumaQTCache bestFullResult;
+ 
+         if (intraMode.cu.m_lumaIntraDir[puIdx] != (uint8_t)ALL_IDX)
+             bmode = intraMode.cu.m_lumaIntraDir[puIdx];
+@@ -1972,6 +2004,15 @@ sse_t Search::estIntraPredQT(Mode &intraMode, const CUGeom& cuGeom, const uint32
+                     if ((modeCosts[mode] < paddedBcost) || ((uint32_t)mode == mpmModes[0])) 
+                         /* choose for R-D analysis only if this mode passes cost threshold or matches MPM[0] */
+                         updateCandList(mode, modeCosts[mode], maxCandCount, rdModeList, candCostList);
++
++                /* Reference samples and RDOQ bit estimates are invariant across
++                 * the RDO candidates for this PU. */
++                if (m_param->rdoqLevel && log2TrSize <= 5)
++                {
++                    m_entropyCoder.load(m_rqt[depth].cur);
++                    m_entropyCoder.estBit(m_entropyCoder.m_estBitsSbac, log2TrSize, true);
++                }
++                bUseCachedIntraData = log2TrSize <= 5;
+             }
+ 
+             /* measure best candidates using simple RDO (no TU splits) */
+@@ -1988,10 +2029,25 @@ sse_t Search::estIntraPredQT(Mode &intraMode, const CUGeom& cuGeom, const uint32
+ 
+                 Cost icosts;
+                 if (checkTransformSkip)
+-                    codeIntraLumaTSkip(intraMode, cuGeom, initTuDepth, absPartIdx, icosts);
++                    codeIntraLumaTSkip(intraMode, cuGeom, initTuDepth, absPartIdx, bUseCachedIntraData, icosts);
+                 else
+-                    codeIntraLumaQT(intraMode, cuGeom, initTuDepth, absPartIdx, false, icosts, depthRange);
+-                COPY2_IF_LT(bcost, icosts.rdcost, bmode, rdModeList[i]);
++                    codeIntraLumaQT(intraMode, cuGeom, initTuDepth, absPartIdx, false, bUseCachedIntraData, NULL, icosts, depthRange);
++
++                if (icosts.rdcost < bcost)
++                {
++                    bcost = icosts.rdcost;
++                    bmode = rdModeList[i];
++                    // noise reduction gathers statistics in every transform, so all of them must run
++                    bBestFullResult = !m_quant.m_nr && cu.m_tuDepth[absPartIdx] == initTuDepth;
++                    if (bBestFullResult)
++                    {
++                        bestFullResult.cost = icosts;
++                        bestFullResult.cbf = cu.m_cbf[0][absPartIdx];
++                        bestFullResult.transformSkip = cu.m_transformSkip[0][absPartIdx];
++                        extractIntraResultQT(cu, *reconYuv, initTuDepth, absPartIdx);
++                        m_entropyCoder.store(intraMode.contexts);
++                    }
++                }
+             }
+         }
+ 
+@@ -2002,16 +2058,26 @@ sse_t Search::estIntraPredQT(Mode &intraMode, const CUGeom& cuGeom, const uint32
+         m_entropyCoder.load(m_rqt[depth].cur);
+ 
+         Cost icosts;
+-        if (checkTransformSkip)
+-            codeIntraLumaTSkip(intraMode, cuGeom, initTuDepth, absPartIdx, icosts);
++        if (checkTransformSkip && bBestFullResult)
++        {
++            icosts = bestFullResult.cost;
++            cu.setTUDepthSubParts(initTuDepth, absPartIdx, depth + initTuDepth);
++            cu.setCbfSubParts(bestFullResult.cbf, TEXT_LUMA, absPartIdx, depth + initTuDepth);
++            cu.setTransformSkipSubParts(bestFullResult.transformSkip, TEXT_LUMA, absPartIdx, depth + initTuDepth);
++            predIntraLumaAng(bmode, predYuv->getLumaAddr(absPartIdx), predYuv->m_size, log2TrSize);
++            m_entropyCoder.load(intraMode.contexts);
++        }
++        else if (checkTransformSkip)
++            codeIntraLumaTSkip(intraMode, cuGeom, initTuDepth, absPartIdx, bUseCachedIntraData, icosts);
+         else
+-            codeIntraLumaQT(intraMode, cuGeom, initTuDepth, absPartIdx, true, icosts, depthRange);
++            codeIntraLumaQT(intraMode, cuGeom, initTuDepth, absPartIdx, true, bUseCachedIntraData, bBestFullResult ? &bestFullResult : NULL, icosts, depthRange);
+         totalDistortion += icosts.distortion;
+ 
+-        extractIntraResultQT(cu, *reconYuv, initTuDepth, absPartIdx);
++        if (!bBestFullResult || cu.m_tuDepth[absPartIdx] != initTuDepth)
++            extractIntraResultQT(cu, *reconYuv, initTuDepth, absPartIdx);
+ 
+         // set reconstruction for next intra prediction blocks
+-        if (puIdx != numPU - 1)
++        if (puIdx != numPU - 1 || (checkTransformSkip && bBestFullResult))
+         {
+             /* This has important implications for parallelism and RDO.  It is writing intermediate results into the
+              * output recon picture, so it cannot proceed in parallel with anything else when doing INTRA_NXN. Also
+@@ -2632,7 +2698,7 @@ void Search::predInterSearch(Mode& interMode, const CUGeom& cuGeom, bool bChroma
+                 int numMvc = cu.getPMV(interMode.interNeighbours, list, ref, interMode.amvpCand[list][ref], mvc);
+ #endif
+                 const MV* amvp = interMode.amvpCand[list][ref];
+-                int mvpIdx = selectMVP(cu, pu, amvp, list, ref);
++                int mvpIdx;
+                 MV mvmin, mvmax, outmv, mvp;
+                 if (useAsMVP)
+                 {
+@@ -2640,7 +2706,10 @@ void Search::predInterSearch(Mode& interMode, const CUGeom& cuGeom, bool bChroma
+                     mvpIdx = interDataCTU->mvpIdx[list][cuIdx + puIdx];
+                 }
+                 else
++                {
++                    mvpIdx = selectMVP(cu, pu, amvp, list, ref);
+                     mvp = amvp[mvpIdx];
++                }
+                 if (m_param->searchMethod == X265_SEA)
+                 {
+                     int puX = puIdx & 1;
+@@ -4934,6 +5003,11 @@ void Search::getBlkBits(PartSize cuMode, bool bPSlice, int partIdx, uint32_t las
+ /* Check if using an alternative MVP would result in a smaller MVD + signal bits */
+ const MV& Search::checkBestMVP(const MV* amvpCand, const MV& mv, int& mvpIdx, uint32_t& outBits, uint32_t& outCost) const
+ {
++    /* A zero MVD is already minimal; identical predictors cannot improve it either.
++     * Keep the current predictor on ties, as in the bit-cost comparison below. */
++    if (mv == amvpCand[mvpIdx] || amvpCand[0] == amvpCand[1])
++        return amvpCand[mvpIdx];
++
+     int diffBits = m_me.bitcost(mv, amvpCand[!mvpIdx]) - m_me.bitcost(mv, amvpCand[mvpIdx]);
+     if (diffBits < 0)
+     {
+@@ -5222,15 +5296,19 @@ void Search::encodeResAndCalcRdInterCU(Mode& interMode, const CUGeom& cuGeom, bo
+ 
+     m_entropyCoder.store(interMode.contexts);
+ 
+-    if (cu.getQtRootCbf(0))
++    // without residual the reconstruction is the prediction
++    const bool bCbf = !!cu.getQtRootCbf(0);
++    sse_t bestLumaDist = m_predDist[0];
++    if (bCbf)
++    {
+         reconYuv->addClip(*predYuv, *resiYuv, log2CUSize, m_frame->m_fencPic->m_picCsp);
++        bestLumaDist =
++            primitives.cu[sizeIdx].sse_pp(fencYuv->m_buf[0], fencYuv->m_size, reconYuv->m_buf[0], reconYuv->m_size);
++    }
+     else
+         reconYuv->copyFromYuv(*predYuv);
+ 
+     // update with clipped distortion and cost (qp estimation loop uses unclipped values)
+-    // without residual the reconstruction is the prediction
+-    const bool bCbf = !!cu.getQtRootCbf(0);
+-    sse_t bestLumaDist = bCbf ? primitives.cu[sizeIdx].sse_pp(fencYuv->m_buf[0], fencYuv->m_size, reconYuv->m_buf[0], reconYuv->m_size) : m_predDist[0];
+     interMode.distortion = bestLumaDist;
+     if (!bCbf)
+     {
+diff --git a/source/encoder/search.h b/source/encoder/search.h
+index c93599a..4e3247e 100644
+--- a/source/encoder/search.h
++++ b/source/encoder/search.h
+@@ -447,6 +447,13 @@ protected:
+         Cost() { rdcost = 0; bits = 0; distortion = 0; energy = 0; }
+     };
+ 
++    struct IntraLumaQTCache
++    {
++        Cost cost;
++        uint32_t cbf;
++        uint32_t transformSkip;
++    };
++
+     struct TUInfoCache
+     {
+         Cost cost[NUM_SUBPART];
+@@ -459,9 +466,9 @@ protected:
+     bool     splitTU(Mode& mode, const CUGeom& cuGeom, uint32_t absPartIdx, uint32_t tuDepth, ShortYuv& resiYuv, Cost& splitCost, const uint32_t depthRange[2], int32_t splitMore);
+     void     estimateResidualQT(Mode& mode, const CUGeom& cuGeom, uint32_t absPartIdx, uint32_t depth, ShortYuv& resiYuv, Cost& costs, const uint32_t depthRange[2], int32_t splitMore = -1);
+ 
+-    // generate prediction, generate residual and recon. if bAllowSplit, find optimal RQT splits
+-    void     codeIntraLumaQT(Mode& mode, const CUGeom& cuGeom, uint32_t tuDepth, uint32_t absPartIdx, bool bAllowSplit, Cost& costs, const uint32_t depthRange[2]);
+-    void     codeIntraLumaTSkip(Mode& mode, const CUGeom& cuGeom, uint32_t tuDepth, uint32_t absPartIdx, Cost& costs);
++    // generate prediction, residual, and reconstruction; reuse per-PU data when the caller has prepared it
++    void     codeIntraLumaQT(Mode& mode, const CUGeom& cuGeom, uint32_t tuDepth, uint32_t absPartIdx, bool bAllowSplit, bool bUseCachedIntraData, const IntraLumaQTCache* fullResult, Cost& costs, const uint32_t depthRange[2]);
++    void     codeIntraLumaTSkip(Mode& mode, const CUGeom& cuGeom, uint32_t tuDepth, uint32_t absPartIdx, bool bUseCachedIntraData, Cost& costs);
+     void     extractIntraResultQT(CUData& cu, Yuv& reconYuv, uint32_t tuDepth, uint32_t absPartIdx);
+ 
+     // generate chroma prediction, generate residual and recon
+diff --git a/source/test/mbdstharness.cpp b/source/test/mbdstharness.cpp
+index 05027d1..fdc2fdc 100644
+--- a/source/test/mbdstharness.cpp
++++ b/source/test/mbdstharness.cpp
+@@ -376,6 +376,66 @@ bool MBDstHarness::check_psyRdoQuant_primitive(psyRdoQuant_t ref, psyRdoQuant_t
+ 
+     return true;
+ }
++
++bool MBDstHarness::check_nonPsyRdoQuantAll_primitive(nonPsyRdoQuantAll_t ref, nonPsyRdoQuantAll_t opt, int numCoeff)
++{
++    ALIGN_VAR_64(int64_t, refDest[MAX_TU_SIZE]);
++    ALIGN_VAR_64(int64_t, optDest[MAX_TU_SIZE]);
++
++    for (int i = 0, j = 0; i < ITERS; i++, j += INCR)
++    {
++        int64_t totalRdCostRef = rand();
++        int64_t totalUncodedCostRef = rand();
++        int64_t totalRdCostOpt = totalRdCostRef;
++        int64_t totalUncodedCostOpt = totalUncodedCostRef;
++        int index = rand() % TEST_CASES;
++
++        memset(refDest, 0, sizeof(refDest));
++        memset(optDest, 0, sizeof(optDest));
++        ref(short_test_buff[index] + j, refDest, &totalUncodedCostRef, &totalRdCostRef);
++        checked(opt, short_test_buff[index] + j, optDest, &totalUncodedCostOpt, &totalRdCostOpt);
++
++        if (memcmp(refDest, optDest, numCoeff * sizeof(*refDest)) ||
++            totalUncodedCostRef != totalUncodedCostOpt || totalRdCostRef != totalRdCostOpt)
++            return false;
++
++        reportfail();
++    }
++
++    return true;
++}
++
++bool MBDstHarness::check_psyRdoQuantAll_primitive(psyRdoQuantAll_t ref, psyRdoQuantAll_t opt, int numCoeff)
++{
++    ALIGN_VAR_64(int64_t, refDest[MAX_TU_SIZE]);
++    ALIGN_VAR_64(int64_t, optDest[MAX_TU_SIZE]);
++
++    const int64_t scales[] = { 0, INT32_MAX, 1LL << 31, (1LL << 32) + 1, (1LL << 36) - 1 };
++    const int numScales = sizeof(scales) / sizeof(scales[0]);
++    for (int i = 0, j = 0; i < ITERS; i++, j += INCR)
++    {
++        int64_t totalRdCostRef = rand();
++        int64_t totalUncodedCostRef = rand();
++        int64_t totalRdCostOpt = totalRdCostRef;
++        int64_t totalUncodedCostOpt = totalUncodedCostRef;
++        int64_t psyScale = i % 2 ? scales[(i / 2) % numScales] : rand();
++        int index = rand() % TEST_CASES;
++
++        memset(refDest, 0, sizeof(refDest));
++        memset(optDest, 0, sizeof(optDest));
++        ref(short_test_buff[index] + j, short_test_buff1[index] + j, refDest, &totalUncodedCostRef, &totalRdCostRef, &psyScale);
++        checked(opt, short_test_buff[index] + j, short_test_buff1[index] + j, optDest, &totalUncodedCostOpt, &totalRdCostOpt, &psyScale);
++
++        if (memcmp(refDest, optDest, numCoeff * sizeof(*refDest)) ||
++            totalUncodedCostRef != totalUncodedCostOpt || totalRdCostRef != totalRdCostOpt)
++            return false;
++
++        reportfail();
++    }
++
++    return true;
++}
++
+ bool MBDstHarness::check_psyRdoQuant_primitive_avx2(psyRdoQuant_t1 ref, psyRdoQuant_t1 opt)
+ {
+     int j = 0;
+@@ -579,6 +639,22 @@ bool MBDstHarness::testCorrectness(const EncoderPrimitives& ref, const EncoderPr
+         }
+     }
+     for (int i = 0; i < NUM_TR_SIZE; i++)
++    {
++        int numCoeff = 1 << (2 * (i + 2));
++        if (opt.cu[i].nonPsyRdoQuantAll &&
++            !check_nonPsyRdoQuantAll_primitive(ref.cu[i].nonPsyRdoQuantAll, opt.cu[i].nonPsyRdoQuantAll, numCoeff))
++        {
++            printf("nonPsyRdoQuantAll[%dx%d]: Failed!\n", 4 << i, 4 << i);
++            return false;
++        }
++        if (opt.cu[i].psyRdoQuantAll &&
++            !check_psyRdoQuantAll_primitive(ref.cu[i].psyRdoQuantAll, opt.cu[i].psyRdoQuantAll, numCoeff))
++        {
++            printf("psyRdoQuantAll[%dx%d]: Failed!\n", 4 << i, 4 << i);
++            return false;
++        }
++    }
++    for (int i = 0; i < NUM_TR_SIZE; i++)
+     {
+         if (opt.cu[i].psyRdoQuant_1p)
+         {
+diff --git a/source/test/mbdstharness.h b/source/test/mbdstharness.h
+index b8430bb..152a7c5 100644
+--- a/source/test/mbdstharness.h
++++ b/source/test/mbdstharness.h
+@@ -65,6 +65,8 @@ protected:
+     bool check_dequant_primitive(dequant_normal_t ref, dequant_normal_t opt);
+     bool check_nonPsyRdoQuant_primitive(nonPsyRdoQuant_t ref, nonPsyRdoQuant_t opt);
+     bool check_psyRdoQuant_primitive(psyRdoQuant_t ref, psyRdoQuant_t opt);
++    bool check_nonPsyRdoQuantAll_primitive(nonPsyRdoQuantAll_t ref, nonPsyRdoQuantAll_t opt, int numCoeff);
++    bool check_psyRdoQuantAll_primitive(psyRdoQuantAll_t ref, psyRdoQuantAll_t opt, int numCoeff);
+     bool check_quant_primitive(quant_t ref, quant_t opt);
+     bool check_nquant_primitive(nquant_t ref, nquant_t opt);
+     bool check_dct_primitive(dct_t ref, dct_t opt, intptr_t width);
+diff --git a/source/test/save-load-tests.txt b/source/test/save-load-tests.txt
+index de7b80a..8aecac4 100644
+--- a/source/test/save-load-tests.txt
++++ b/source/test/save-load-tests.txt
+@@ -19,3 +19,7 @@ RaceHorses_416x240_30.y4m,   --preset slow --no-cutree --ctu 16 --analysis-save
+ crowd_run_540p50.y4m,   --preset veryslow --analysis-save x265_analysis_540.dat  --analysis-save-reuse-level 10 --scale-factor 2 --bitrate 5000 --vbv-bufsize 15000 --vbv-maxrate 9000::crowd_run_1080p50.y4m,   --preset veryslow --analysis-save x265_analysis_1080.dat  --analysis-save-reuse-level 10 --scale-factor 2 --bitrate 10000 --vbv-bufsize 30000 --vbv-maxrate 17500::crowd_run_1080p50.y4m,  --preset veryslow --analysis-save x265_analysis_1080.dat --analysis-load x265_analysis_540.dat --refine-intra 4 --dynamic-refine --analysis-load-reuse-level 10 --analysis-save-reuse-level 10 --scale-factor 2 --bitrate 10000 --vbv-bufsize 30000 --vbv-maxrate 17500::crowd_run_2160p50.y4m,  --preset veryslow --analysis-save x265_analysis_2160.dat --analysis-load x265_analysis_1080.dat --refine-intra 3 --dynamic-refine --analysis-load-reuse-level 10 --analysis-save-reuse-level 10 --scale-factor 2 --bitrate 24000 --vbv-bufsize 84000 --vbv-maxrate 49000::crowd_run_2160p50.y4m,  --preset veryslow --analysis-load x265_analysis_2160.dat --refine-intra 2 --dynamic-refine --analysis-load-reuse-level 10 --scale-factor 1 --bitrate 24000 --vbv-bufsize 84000 --vbv-maxrate 49000
+ crowd_run_540p50.y4m,  --preset medium --no-cutree --analysis-save x265_analysis_540.dat  --analysis-save-reuse-level 10 --scale-factor 2 --bitrate 5000 --vbv-bufsize 15000 --vbv-maxrate 9000::crowd_run_1080p50.y4m,  --preset medium --no-cutree --analysis-save x265_analysis_1080.dat  --analysis-save-reuse-level 10 --scale-factor 2 --bitrate 10000 --vbv-bufsize 30000 --vbv-maxrate 17500::crowd_run_1080p50.y4m,  --preset medium --no-cutree --analysis-save x265_analysis_1080.dat --analysis-load x265_analysis_540.dat --refine-intra 4 --dynamic-refine --analysis-load-reuse-level 10 --analysis-save-reuse-level 10 --scale-factor 2 --bitrate 10000 --vbv-bufsize 30000 --vbv-maxrate 17500::crowd_run_2160p50.y4m,  --preset medium --no-cutree --analysis-save x265_analysis_2160.dat --analysis-load x265_analysis_1080.dat --refine-intra 3 --dynamic-refine --analysis-load-reuse-level 10 --analysis-save-reuse-level 10 --scale-factor 2 --bitrate 24000 --vbv-bufsize 84000 --vbv-maxrate 49000::crowd_run_2160p50.y4m,  --preset medium --no-cutree --analysis-load x265_analysis_2160.dat --refine-intra 2 --dynamic-refine --analysis-load-reuse-level 10 --scale-factor 1 --bitrate 24000 --vbv-bufsize 84000 --vbv-maxrate 49000
+ News-4k.y4m,  --preset medium --analysis-save x265_analysis_fdup.dat --frame-dup --hrd --bitrate 10000 --vbv-bufsize 15000 --vbv-maxrate 12000::News-4k.y4m, --analysis-load x265_analysis_fdup.dat --frame-dup --hrd --bitrate 10000 --vbv-bufsize 15000 --vbv-maxrate 12000
++
++big_buck_bunny_360p24.y4m,--preset slow --no-cutree --qp 22 --analysis-save x265_analysis.dat --analysis-save-reuse-level 10::big_buck_bunny_360p24.y4m,--preset slow --no-cutree --qp 22 --analysis-load x265_analysis.dat --analysis-load-reuse-level 10 --refine-inter 2 --refine-mv 1
++big_buck_bunny_360p24.y4m,--preset slow --no-cutree --qp 22 --analysis-save x265_analysis.dat --analysis-save-reuse-level 10::big_buck_bunny_360p24.y4m,--preset slow --no-cutree --qp 22 --analysis-load x265_analysis.dat --analysis-load-reuse-level 10 --refine-inter 2 --refine-mv 2
++big_buck_bunny_360p24.y4m,--preset slow --no-cutree --qp 22 --analysis-save x265_analysis.dat --analysis-save-reuse-level 10::big_buck_bunny_360p24.y4m,--preset slow --no-cutree --qp 22 --analysis-load x265_analysis.dat --analysis-load-reuse-level 10 --refine-inter 2 --refine-mv 3

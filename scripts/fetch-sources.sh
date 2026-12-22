@@ -73,10 +73,35 @@ else
   warn "gpg not available; relying on the SHA256 pin alone"
 fi
 
-if [ ! -f "$WORK_DIR/ffmpeg-$FFMPEG_VERSION/configure" ]; then
+# The release tarball plus our own changes to it, in patches/ (what and why:
+# patches/README.md). The stamp holds their checksum: a tree unpacked with other
+# patches, or before one was edited or removed, is unpacked again.
+FF_TREE="$WORK_DIR/ffmpeg-$FFMPEG_VERSION"
+FF_PATCHES="none"
+for p in "$REPO_ROOT"/patches/*.patch; do
+  [ -f "$p" ] && FF_PATCHES="$FF_PATCHES-$(cksum < "$p" | cut -d' ' -f1)"
+done
+if [ ! -f "$FF_TREE/configure" ] ||
+   [ "$(cat "$FF_TREE/.tas-patches" 2>/dev/null)" != "$FF_PATCHES" ]; then
   log "unpacking FFmpeg $FFMPEG_VERSION"
-  rm -rf "$WORK_DIR/ffmpeg-$FFMPEG_VERSION"
+  rm -rf "$FF_TREE"
   tar -C "$WORK_DIR" -xf "$FF_TARBALL"
+  # GIT_CEILING_DIRECTORIES: the tree lies inside this repository, and there
+  # `git apply` silently skips every path that is not below the current
+  # directory of the repository it finds. Without one it applies them all.
+  # Hence the two checks afterwards: skipped paths pass both, a patch that is
+  # in passes only the reverse one.
+  ff_apply() ( cd "$FF_TREE" &&
+               GIT_CEILING_DIRECTORIES="$(cd "$WORK_DIR" && pwd -P)" git apply "$@" )
+  for p in "$REPO_ROOT"/patches/*.patch; do
+    [ -f "$p" ] || continue
+    log "applying $(basename "$p")"
+    ff_apply "$p" || die "$(basename "$p") does not apply to FFmpeg $FFMPEG_VERSION"
+    if ! ff_apply -R --check "$p" || ff_apply --check "$p" 2>/dev/null; then
+      die "$(basename "$p") was not applied"
+    fi
+  done
+  echo "$FF_PATCHES" > "$FF_TREE/.tas-patches"
 fi
 
 # Assert the SONAME majors match versions.lock BEFORE building anything.

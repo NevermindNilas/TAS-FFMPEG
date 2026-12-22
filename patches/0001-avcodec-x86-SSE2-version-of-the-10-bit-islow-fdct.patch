@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tas-ffmpeg <tas-ffmpeg@localhost>
+Date: Mon, 21 Dec 2026 23:36:37 +0200
+Subject: [PATCH] avcodec/x86: SSE2 version of the 10-bit islow fdct
+
+Same integers as ff_jpeg_fdct_islow_10(). Used by prores_ks, prores_aw and 10-bit dnxhd.
+---
+ libavcodec/x86/Makefile       |   3 +-
+ libavcodec/x86/fdct.h         |   1 +
+ libavcodec/x86/fdct_islow10.c | 123 ++++++++++++++++++++++++++++++++++
+ libavcodec/x86/fdctdsp_init.c |   5 ++
+ 4 files changed, 131 insertions(+), 1 deletion(-)
+ create mode 100644 libavcodec/x86/fdct_islow10.c
+
+diff --git a/libavcodec/x86/Makefile b/libavcodec/x86/Makefile
+index 890ac15..a6841fe 100644
+--- a/libavcodec/x86/Makefile
++++ b/libavcodec/x86/Makefile
+@@ -11,7 +11,8 @@ X86ASM-OBJS-$(CONFIG_BLOCKDSP)         += x86/blockdsp_init.o
+ X86ASM-OBJS-$(CONFIG_BSWAPDSP)         += x86/bswapdsp_init.o
+ X86ASM-OBJS-$(CONFIG_DIRAC_DECODER)    += x86/diracdsp_init.o           \
+                                           x86/dirac_dwt_init.o
+-OBJS-$(CONFIG_FDCTDSP)                 += x86/fdctdsp_init.o x86/fdct.o
++OBJS-$(CONFIG_FDCTDSP)                 += x86/fdctdsp_init.o x86/fdct.o \
++                                          x86/fdct_islow10.o
+ X86ASM-OBJS-$(CONFIG_FMTCONVERT)       += x86/fmtconvert_init.o
+ X86ASM-OBJS-$(CONFIG_H263DSP)          += x86/h263dsp_init.o
+ X86ASM-OBJS-$(CONFIG_H264CHROMA)       += x86/h264chroma_init.o
+diff --git a/libavcodec/x86/fdct.h b/libavcodec/x86/fdct.h
+index 164d4fb..3c686a1 100644
+--- a/libavcodec/x86/fdct.h
++++ b/libavcodec/x86/fdct.h
+@@ -22,5 +22,6 @@
+ #include <stdint.h>
+ 
+ void ff_fdct_sse2(int16_t *block);
++void ff_fdct_islow10_sse2(int16_t *block);
+ 
+ #endif /* AVCODEC_X86_FDCT_H */
+diff --git a/libavcodec/x86/fdct_islow10.c b/libavcodec/x86/fdct_islow10.c
+new file mode 100644
+index 0000000..efb5602
+--- /dev/null
++++ b/libavcodec/x86/fdct_islow10.c
+@@ -0,0 +1,123 @@
++/*
++ * SSE2 version of the 10-bit jpeg_fdct_islow
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/**
++ * @file
++ * The same integers as ff_jpeg_fdct_islow_10() for samples of up to 10 bits.
++ *
++ * jfdctint_template.c shares multiplications between its outputs. Multiplied
++ * out, every output is a sum of four products of a 16-bit difference or sum
++ * of two inputs with a 16-bit constant, which is two pmaddwd; the 32-bit
++ * totals before rounding are the same, so the results are too. The even part
++ * works on tmp0-tmp3 and not on their sums, which need 17 bits in the
++ * second pass.
++ */
++
++#include "config.h"
++
++#if ARCH_X86_64
++
++#include <emmintrin.h>
++
++#include "libavutil/attributes.h"
++#include "fdct.h"
++
++#define PAIR(a, b) _mm_set1_epi32((int)(((unsigned)(b) << 16) | ((a) & 0xFFFF)))
++
++/* a * ca + b * cb + c * cc + d * cd, rounded and shifted, for 8 columns */
++static av_always_inline __m128i dot4(__m128i ab_lo, __m128i ab_hi,
++                                     __m128i cd_lo, __m128i cd_hi,
++                                     __m128i cab, __m128i ccd,
++                                     __m128i rnd, int shift)
++{
++    __m128i lo = _mm_add_epi32(_mm_madd_epi16(ab_lo, cab), _mm_madd_epi16(cd_lo, ccd));
++    __m128i hi = _mm_add_epi32(_mm_madd_epi16(ab_hi, cab), _mm_madd_epi16(cd_hi, ccd));
++    lo = _mm_srai_epi32(_mm_add_epi32(lo, rnd), shift);
++    hi = _mm_srai_epi32(_mm_add_epi32(hi, rnd), shift);
++    return _mm_packs_epi32(lo, hi);
++}
++
++static av_always_inline void transpose8(__m128i r[8])
++{
++    __m128i a0 = _mm_unpacklo_epi16(r[0], r[1]), a1 = _mm_unpackhi_epi16(r[0], r[1]);
++    __m128i a2 = _mm_unpacklo_epi16(r[2], r[3]), a3 = _mm_unpackhi_epi16(r[2], r[3]);
++    __m128i a4 = _mm_unpacklo_epi16(r[4], r[5]), a5 = _mm_unpackhi_epi16(r[4], r[5]);
++    __m128i a6 = _mm_unpacklo_epi16(r[6], r[7]), a7 = _mm_unpackhi_epi16(r[6], r[7]);
++    __m128i b0 = _mm_unpacklo_epi32(a0, a2), b1 = _mm_unpackhi_epi32(a0, a2);
++    __m128i b2 = _mm_unpacklo_epi32(a1, a3), b3 = _mm_unpackhi_epi32(a1, a3);
++    __m128i b4 = _mm_unpacklo_epi32(a4, a6), b5 = _mm_unpackhi_epi32(a4, a6);
++    __m128i b6 = _mm_unpacklo_epi32(a5, a7), b7 = _mm_unpackhi_epi32(a5, a7);
++    r[0] = _mm_unpacklo_epi64(b0, b4);
++    r[1] = _mm_unpackhi_epi64(b0, b4);
++    r[2] = _mm_unpacklo_epi64(b1, b5);
++    r[3] = _mm_unpackhi_epi64(b1, b5);
++    r[4] = _mm_unpacklo_epi64(b2, b6);
++    r[5] = _mm_unpackhi_epi64(b2, b6);
++    r[6] = _mm_unpacklo_epi64(b3, b7);
++    r[7] = _mm_unpackhi_epi64(b3, b7);
++}
++
++/* shift: CONST_BITS - PASS1_BITS (12) in the first pass, CONST_BITS +
++ * OUT_SHIFT (15) in the second. Outputs 0 and 4 have no constant. */
++static av_always_inline void fdct_pass(__m128i r[8], int second)
++{
++    const int shift   = second ? 15 : 12;
++    const __m128i rnd = _mm_set1_epi32(1 << (shift - 1));
++    const __m128i t0  = _mm_add_epi16(r[0], r[7]), t7 = _mm_sub_epi16(r[0], r[7]);
++    const __m128i t1  = _mm_add_epi16(r[1], r[6]), t6 = _mm_sub_epi16(r[1], r[6]);
++    const __m128i t2  = _mm_add_epi16(r[2], r[5]), t5 = _mm_sub_epi16(r[2], r[5]);
++    const __m128i t3  = _mm_add_epi16(r[3], r[4]), t4 = _mm_sub_epi16(r[3], r[4]);
++    const __m128i e01l = _mm_unpacklo_epi16(t0, t1), e01h = _mm_unpackhi_epi16(t0, t1);
++    const __m128i e32l = _mm_unpacklo_epi16(t3, t2), e32h = _mm_unpackhi_epi16(t3, t2);
++    const __m128i o45l = _mm_unpacklo_epi16(t4, t5), o45h = _mm_unpackhi_epi16(t4, t5);
++    const __m128i o67l = _mm_unpacklo_epi16(t6, t7), o67h = _mm_unpackhi_epi16(t6, t7);
++
++    if (second) {
++        const __m128i r0 = _mm_set1_epi32(2);
++        r[0] = dot4(e01l, e01h, e32l, e32h, PAIR(1,  1), PAIR(1,  1), r0, 2);
++        r[4] = dot4(e01l, e01h, e32l, e32h, PAIR(1, -1), PAIR(1, -1), r0, 2);
++    } else {
++        const __m128i s03 = _mm_add_epi16(t0, t3), s12 = _mm_add_epi16(t1, t2);
++        r[0] = _mm_slli_epi16(_mm_add_epi16(s03, s12), 1);
++        r[4] = _mm_slli_epi16(_mm_sub_epi16(s03, s12), 1);
++    }
++    r[2] = dot4(e01l, e01h, e32l, e32h, PAIR(10703,   4433), PAIR(-10703, -4433), rnd, shift);
++    r[6] = dot4(e01l, e01h, e32l, e32h, PAIR( 4433, -10704), PAIR( -4433, 10704), rnd, shift);
++    r[7] = dot4(o45l, o45h, o67l, o67h, PAIR(-11363,  9633), PAIR( -6436,  2260), rnd, shift);
++    r[5] = dot4(o45l, o45h, o67l, o67h, PAIR(  9633,  2261), PAIR(-11362,  6437), rnd, shift);
++    r[3] = dot4(o45l, o45h, o67l, o67h, PAIR( -6436, -11362), PAIR(-2259,  9633), rnd, shift);
++    r[1] = dot4(o45l, o45h, o67l, o67h, PAIR(  2260,  6437), PAIR(  9633, 11363), rnd, shift);
++}
++
++void ff_fdct_islow10_sse2(int16_t *block)
++{
++    __m128i r[8];
++
++    for (int i = 0; i < 8; i++)
++        r[i] = _mm_loadu_si128((const __m128i *)(block + 8 * i));
++    transpose8(r);
++    fdct_pass(r, 0);
++    transpose8(r);
++    fdct_pass(r, 1);
++    for (int i = 0; i < 8; i++)
++        _mm_storeu_si128((__m128i *)(block + 8 * i), r[i]);
++}
++
++#endif /* ARCH_X86_64 */
+diff --git a/libavcodec/x86/fdctdsp_init.c b/libavcodec/x86/fdctdsp_init.c
+index 107912a..3236866 100644
+--- a/libavcodec/x86/fdctdsp_init.c
++++ b/libavcodec/x86/fdctdsp_init.c
+@@ -37,4 +37,9 @@ av_cold void ff_fdctdsp_init_x86(FDCTDSPContext *c, AVCodecContext *avctx,
+         }
+     }
+ #endif
++#if ARCH_X86_64
++    /* the same output as ff_jpeg_fdct_islow_10() */
++    if (avctx->bits_per_raw_sample == 10 || avctx->bits_per_raw_sample == 9)
++        c->fdct = ff_fdct_islow10_sse2;
++#endif
+ }

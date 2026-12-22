@@ -45,3 +45,4 @@ LICENSE       text eol=lf
 *.gz      binary
 *.png     binary
 *.asc     binary
+*.patch -text

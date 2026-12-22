@@ -31,12 +31,16 @@ undistributable.
 The complete corresponding source for these binaries — the unmodified FFmpeg
 release tarball, the exact commit of every third-party library linked into
 them, and the complete build system used to produce them (`versions.lock`,
-`flags/`, `scripts/`, `docker/`, `.github/`) — is published as
+`flags/`, `patches/`, `scripts/`, `docker/`, `.github/`) — is published as
 `tas-ffmpeg-@FFMPEG_VERSION@-corresponding-source.tar.xz` alongside these
 binaries in the same release, and is available for as long as these binaries
 are distributed.
 
-No patches are applied to FFmpeg or to any dependency. The literal
+These binaries are a modified version of FFmpeg: the changes in `patches/` are
+applied to the release tarball, and that archive contains them. They only make
+encoders faster and are licensed like the files they change. Three
+dependencies are modified too: x264 (`patches/x264/`), x265 (`patches/x265/`)
+and, on Windows, one line of libvpl (`scripts/build-deps.sh`). The literal
 `./configure` command line used for each platform is included in that archive
 and also at `share/tas-ffmpeg/configure-command.txt` inside this one.
 
