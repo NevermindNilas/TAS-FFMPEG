@@ -348,6 +348,51 @@ jobs:
           # scripts/verify-output.sh's macOS allowlist FAILS the build if any
           # /opt/homebrew or /usr/local path appears in `otool -L`.
 
+      # macos-x86_64 is built on an Apple Silicon runner. The Intel runners are
+      # the slowest there are and have no Homebrew bottles any more: 100 minutes
+      # against 14 for the arm64 leg (run 51050245351).
+      #
+      # It stays a native build for every script and configure, NOT a cross
+      # build: Rosetta 2 runs the x86_64 programs they build and probe with, and
+      # Xcode, SDK and flags (-arch x86_64) are the same as on Intel. Only what
+      # asks for the type of the machine has to hear x86_64:
+      #   uname   config.guess, FFmpeg, x264 and scripts/lib/common.sh ask it;
+      #   meson   asks python, so it runs in an x86_64 one;
+      #   cmake   reads CMAKE_APPLE_SILICON_PROCESSOR.
+      # Do not start the whole build under `arch -x86_64` instead: then clang and
+      # every shell run under Rosetta too, and after an hour it had not finished
+      # the dependencies (run 52012307922).
+      # The `verify-macos-x86_64` job runs the result on a real Intel Mac.
+      - name: python for meson (macOS x86_64)
+        id: py-x64
+        if: matrix.on_arm64
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          architecture: x64
+          update-environment: false
+
+      - name: Answer x86_64 (macOS x86_64)
+        if: matrix.on_arm64
+        run: |
+          T="$RUNNER_TEMP/x86_64"
+          mkdir -p "$T/bin"
+          "${{ steps.py-x64.outputs.python-path }}" -m venv "$T/venv"
+          echo 'meson==1.13.0 --hash=sha256:7a0a42fbad2c72b18cfb78c6149e2005a8c425081380f7c6efdfd724afa389e2' \
+            > "$T/meson.txt"
+          "$T/venv/bin/pip" install --quiet --disable-pip-version-check \
+            --only-binary :all: --require-hashes -r "$T/meson.txt"
+          printf '#!/bin/sh\nexec /usr/bin/arch -x86_64 "%s" "%s" "$@"\n' \
+            "$T/venv/bin/python" "$T/venv/bin/meson" > "$T/bin/meson"
+          printf '#!/bin/sh\nexec /usr/bin/arch -x86_64 /usr/bin/uname "$@"\n' > "$T/bin/uname"
+          chmod +x "$T/bin/meson" "$T/bin/uname"
+          echo "$T/bin" >> "$GITHUB_PATH"
+          echo CMAKE_APPLE_SILICON_PROCESSOR=x86_64 >> "$GITHUB_ENV"
+          # Fail here if any of them would answer arm64.
+          test "$("$T/bin/uname" -m)" = x86_64
+          test "$(/usr/bin/arch -x86_64 "$T/venv/bin/python" -c 'import platform; print(platform.machine())')" = x86_64
+          test "$("$T/bin/meson" --version)" = 1.13.0
+
       - name: Build (macOS)
         if: startsWith(matrix.name, 'macos')
         env:
@@ -390,8 +435,30 @@ jobs:
           if-no-files-found: error
 
   # -------------------------------------------------------------------------
+  # The macos-x86_64 archive is built on Apple Silicon (see "Build (macOS)"),
+  # where build.sh has verified it under Rosetta 2. This repeats the whole
+  # verification, on the archive itself, on the machine it is for.
+  verify-macos-x86_64:
+    needs: build
+    if: contains(fromJSON('["", "all", "macos-x86_64"]'), inputs.targets || '')
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-macos-x86_64
+          path: staged
+      - env:
+          TARGET_ARCH: x86_64
+        run: |
+          test "$(uname -m)" = x86_64
+          mkdir unpacked
+          tar -C unpacked -xJf staged/*.tar.xz
+          ./scripts/verify-output.sh "$PWD"/unpacked/*
+
+  # -------------------------------------------------------------------------
   release:
-    needs: [setup, build, source]
+    needs: [setup, build, verify-macos-x86_64, source]
     # `targets` must be all: a partial run would publish an archive set and a
     # SHA256SUMS missing four platforms, and both consumers would vendor a
     # pin whose other targets do not exist.
