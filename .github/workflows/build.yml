@@ -310,32 +310,31 @@ jobs:
           # build_zimg instead exports LIBTOOLIZE=glibtoolize, which is the
           # variable autoreconf looks the tool up through.
           #
-          # openssl@1.1 is unlinked first because the macos-15-intel image
-          # still has it linked at /usr/local/bin/openssl. Intel is a Homebrew
-          # Tier 3 configuration, so openssl@3 (meson -> python -> openssl@3)
-          # is built from source there, cannot link over that symlink, and
-          # `brew install` exits non-zero ("The `brew link` step did not
-          # complete successfully", run 37194952841). Nothing in our build
-          # runs `openssl`; this only moves a symlink.
+          # meson does NOT come from Homebrew. Its formula depends on a python
+          # of its own, and Homebrew no longer has Intel bottles for that chain:
+          # openssl, python, sqlite and a newer cmake were built from source for
+          # 53 minutes (run 51050245351), and openssl and python then collided
+          # with what the image already has in /usr/local/bin. meson is pure
+          # Python, so its wheel on the image's python3 is the same program.
+          # Only `meson` goes on PATH, not the venv's python.
+          python3 -m venv "$RUNNER_TEMP/meson"
+          echo 'meson==1.13.0 --hash=sha256:7a0a42fbad2c72b18cfb78c6149e2005a8c425081380f7c6efdfd724afa389e2' \
+            > "$RUNNER_TEMP/meson.txt"
+          "$RUNNER_TEMP/meson/bin/pip" install --quiet --disable-pip-version-check \
+            --only-binary :all: --require-hashes -r "$RUNNER_TEMP/meson.txt"
+          mkdir -p "$RUNNER_TEMP/bin"
+          ln -s "$RUNNER_TEMP/meson/bin/meson" "$RUNNER_TEMP/bin/meson"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
           #
-          # `brew unlink openssl@1.1` is NOT enough: the image created those
-          # symlinks outside Homebrew's link records, so it reports "0
-          # symlinks removed" and the conflict stays (run 37196971477). Delete
-          # every /usr/local/bin symlink whose TARGET is inside openssl@1.1 --
-          # matched on the link target, so nothing else can be touched.
-          if brew list --versions openssl@1.1 >/dev/null 2>&1; then
-            brew unlink openssl@1.1 || true
-          fi
-          find /usr/local/bin -maxdepth 1 -type l -lname '*openssl@1.1*' -print -delete
-          #
-          # The same happens with whatever else the image already has in
-          # /usr/local/bin (python.org's idle3.15, run 51041147256), although
-          # every tool was installed and works. So an exit status of brew is a
-          # warning, and what decides is whether each tool runs.
+          # The rest has bottles or is on the image already. An exit status of
+          # brew is only a warning, since it also fails when a tool was
+          # installed but could not be linked over a file of the image; what
+          # decides is whether each tool runs.
           # NO_INSTALL_UPGRADE: the image has a cmake; building the newest one
           # from source took 23 minutes on Intel.
           export HOMEBREW_NO_INSTALL_UPGRADE=1
-          brew install nasm cmake ninja meson pkg-config autoconf automake libtool ||
+          brew install nasm cmake ninja pkg-config autoconf automake libtool ||
             echo "::warning::brew install returned $?; checking the tools themselves"
           hash -r
           for t in nasm cmake ninja meson pkg-config autoreconf automake glibtoolize; do
