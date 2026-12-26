@@ -5,6 +5,27 @@
     "target_arch": "x86_64"
   },
   {
+    "name": "win64",
+    "os": "windows-2022",
+    "target_arch": "x86_64",
+    "share": 1,
+    "deps": "x265_12bit aom"
+  },
+  {
+    "name": "win64",
+    "os": "windows-2022",
+    "target_arch": "x86_64",
+    "share": 2,
+    "deps": "x265_10bit vpx glslang lame"
+  },
+  {
+    "name": "win64",
+    "os": "windows-2022",
+    "target_arch": "x86_64",
+    "share": 3,
+    "deps": "zlib freetype harfbuzz fribidi libass dav1d svtav1 zimg"
+  },
+  {
     "name": "linux64",
     "os": "ubuntu-latest",
     "target_arch": "x86_64",
