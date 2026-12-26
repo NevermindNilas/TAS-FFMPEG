@@ -166,48 +166,62 @@ check_soname swscale    "$SONAME_SWSCALE"
 log "SONAME majors match versions.lock"
 
 # --- Dependencies ----------------------------------------------------------
-fetch_git "$NVCODEC_REPO" "$NVCODEC_COMMIT" "$SRC_DIR/nv-codec-headers" "$NVCODEC_TAG"
-fetch_git "$X264_REPO"    "$X264_COMMIT"    "$SRC_DIR/x264"             "$X264_TAG"
-fetch_git "$X265_REPO"    "$X265_COMMIT"    "$SRC_DIR/x265"             "$X265_TAG"
-fetch_git "$DAV1D_REPO"   "$DAV1D_COMMIT"   "$SRC_DIR/dav1d"            "$DAV1D_TAG"
-fetch_git "$SVTAV1_REPO"  "$SVTAV1_COMMIT"  "$SRC_DIR/svt-av1"          "$SVTAV1_TAG"
-fetch_git "$AOM_REPO"     "$AOM_COMMIT"     "$SRC_DIR/aom"              "$AOM_TAG"
-fetch_git "$VPX_REPO"     "$VPX_COMMIT"     "$SRC_DIR/libvpx"           "$VPX_TAG"
-fetch_git "$OPUS_REPO"    "$OPUS_COMMIT"    "$SRC_DIR/opus"             "$OPUS_TAG"
-fetch_git "$ZLIB_REPO"    "$ZLIB_COMMIT"    "$SRC_DIR/zlib"             "$ZLIB_TAG"
+# Fetched up to 8 at a time: nearly all of it is waiting for servers, and AMF
+# alone (its repository carries sample binaries) takes as long as all the
+# others together. Each fetch verifies its own hash or commit exactly as
+# before. Each log is printed in one piece, in the order below, and the first
+# fetch that failed stops the script.
+FETCH_LOGS="$(mktemp -d)"
+FETCH_PIDS=""
+trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$FETCH_LOGS"' EXIT
+bg() {
+  local n; n="$(echo $FETCH_PIDS | wc -w | tr -d ' ')"
+  while [ "$(jobs -rp | wc -l)" -ge 8 ]; do sleep 0.2; done
+  "$@" > "$FETCH_LOGS/$n" 2>&1 &
+  FETCH_PIDS="$FETCH_PIDS $!"
+}
+bg fetch_git "$NVCODEC_REPO" "$NVCODEC_COMMIT" "$SRC_DIR/nv-codec-headers" "$NVCODEC_TAG"
+bg fetch_git "$X264_REPO"    "$X264_COMMIT"    "$SRC_DIR/x264"             "$X264_TAG"
+bg fetch_git "$X265_REPO"    "$X265_COMMIT"    "$SRC_DIR/x265"             "$X265_TAG"
+bg fetch_git "$DAV1D_REPO"   "$DAV1D_COMMIT"   "$SRC_DIR/dav1d"            "$DAV1D_TAG"
+bg fetch_git "$SVTAV1_REPO"  "$SVTAV1_COMMIT"  "$SRC_DIR/svt-av1"          "$SVTAV1_TAG"
+bg fetch_git "$AOM_REPO"     "$AOM_COMMIT"     "$SRC_DIR/aom"              "$AOM_TAG"
+bg fetch_git "$VPX_REPO"     "$VPX_COMMIT"     "$SRC_DIR/libvpx"           "$VPX_TAG"
+bg fetch_git "$OPUS_REPO"    "$OPUS_COMMIT"    "$SRC_DIR/opus"             "$OPUS_TAG"
+bg fetch_git "$ZLIB_REPO"    "$ZLIB_COMMIT"    "$SRC_DIR/zlib"             "$ZLIB_TAG"
 
 # zimg backs the zscale filter, which TAS needs (ffmpegSettings.py:797).
-fetch_git "$ZIMG_REPO"    "$ZIMG_COMMIT"    "$SRC_DIR/zimg"             "$ZIMG_TAG"
+bg fetch_git "$ZIMG_REPO"    "$ZIMG_COMMIT"    "$SRC_DIR/zimg"             "$ZIMG_TAG"
 
 # libvmaf -- backs the `libvmaf` filter that Nelux/tests/test_software_encoders
 # .py:181 hard-requires (it RAISES at :198, it does not skip).
-fetch_git "$VMAF_REPO"    "$VMAF_COMMIT"    "$SRC_DIR/vmaf"             "$VMAF_TAG"
+bg fetch_git "$VMAF_REPO"    "$VMAF_COMMIT"    "$SRC_DIR/vmaf"             "$VMAF_TAG"
 
 # --- safety-net codecs (see versions.lock; no consumer names these) --------
 # libmp3lame is the only MP3 encoder on Linux and macOS; libvorbis replaces an
 # experimental-gated native encoder; libwebp is the only WebP encoder at all.
-fetch_git "$OGG_REPO"     "$OGG_COMMIT"     "$SRC_DIR/ogg"              "$OGG_TAG"
-fetch_git "$VORBIS_REPO"  "$VORBIS_COMMIT"  "$SRC_DIR/vorbis"           "$VORBIS_TAG"
-fetch_git "$WEBP_REPO"    "$WEBP_COMMIT"    "$SRC_DIR/libwebp"          "$WEBP_TAG"
+bg fetch_git "$OGG_REPO"     "$OGG_COMMIT"     "$SRC_DIR/ogg"              "$OGG_TAG"
+bg fetch_git "$VORBIS_REPO"  "$VORBIS_COMMIT"  "$SRC_DIR/vorbis"           "$VORBIS_TAG"
+bg fetch_git "$WEBP_REPO"    "$WEBP_COMMIT"    "$SRC_DIR/libwebp"          "$WEBP_TAG"
 
 # --- text rendering: subtitles=/ass burn-in and drawtext -------------------
 # NOT needed for subtitle passthrough or transcode -- those codecs are native.
 # Build order freetype -> harfbuzz -> fribidi -> libass is enforced in
 # scripts/build-deps.sh; the fetch order here is irrelevant.
-fetch_git "$FREETYPE_REPO" "$FREETYPE_COMMIT" "$SRC_DIR/freetype"       "$FREETYPE_TAG"
-fetch_git "$HARFBUZZ_REPO" "$HARFBUZZ_COMMIT" "$SRC_DIR/harfbuzz"       "$HARFBUZZ_TAG"
-fetch_git "$FRIBIDI_REPO"  "$FRIBIDI_COMMIT"  "$SRC_DIR/fribidi"        "$FRIBIDI_TAG"
-fetch_git "$LIBASS_REPO"   "$LIBASS_COMMIT"   "$SRC_DIR/libass"         "$LIBASS_TAG"
+bg fetch_git "$FREETYPE_REPO" "$FREETYPE_COMMIT" "$SRC_DIR/freetype"       "$FREETYPE_TAG"
+bg fetch_git "$HARFBUZZ_REPO" "$HARFBUZZ_COMMIT" "$SRC_DIR/harfbuzz"       "$HARFBUZZ_TAG"
+bg fetch_git "$FRIBIDI_REPO"  "$FRIBIDI_COMMIT"  "$SRC_DIR/fribidi"        "$FRIBIDI_TAG"
+bg fetch_git "$LIBASS_REPO"   "$LIBASS_COMMIT"   "$SRC_DIR/libass"         "$LIBASS_TAG"
 
 # Windows + Linux only, but again: always fetched, for the source archive.
-fetch_git "$LIBVPL_REPO"  "$LIBVPL_COMMIT"  "$SRC_DIR/libvpl"           "$LIBVPL_TAG"
-fetch_git "$AMF_REPO"     "$AMF_COMMIT"     "$SRC_DIR/AMF"              "$AMF_TAG"
+bg fetch_git "$LIBVPL_REPO"  "$LIBVPL_COMMIT"  "$SRC_DIR/libvpl"           "$LIBVPL_TAG"
+bg fetch_git "$AMF_REPO"     "$AMF_COMMIT"     "$SRC_DIR/AMF"              "$AMF_TAG"
 
 # Vulkan: Windows + Linux at build time, always fetched. The directory names
 # must match dep_dir() in scripts/lib/common.sh.
-fetch_git "$VULKAN_HEADERS_REPO" "$VULKAN_HEADERS_COMMIT" "$SRC_DIR/Vulkan-Headers" "$VULKAN_HEADERS_TAG"
-fetch_git "$SPIRV_HEADERS_REPO"  "$SPIRV_HEADERS_COMMIT"  "$SRC_DIR/SPIRV-Headers"  "$SPIRV_HEADERS_TAG"
-fetch_git "$GLSLANG_REPO"        "$GLSLANG_COMMIT"        "$SRC_DIR/glslang"        "$GLSLANG_TAG"
+bg fetch_git "$VULKAN_HEADERS_REPO" "$VULKAN_HEADERS_COMMIT" "$SRC_DIR/Vulkan-Headers" "$VULKAN_HEADERS_TAG"
+bg fetch_git "$SPIRV_HEADERS_REPO"  "$SPIRV_HEADERS_COMMIT"  "$SRC_DIR/SPIRV-Headers"  "$SPIRV_HEADERS_TAG"
+bg fetch_git "$GLSLANG_REPO"        "$GLSLANG_COMMIT"        "$SRC_DIR/glslang"        "$GLSLANG_TAG"
 
 # --- VAAPI stack (linux/x86_64 only at build time, always fetched) ---------
 # See versions.lock LIBVA_*/LIBDRM_*/IMPLIB_* for the whole argument. Short
@@ -219,9 +233,9 @@ fetch_git "$GLSLANG_REPO"        "$GLSLANG_COMMIT"        "$SRC_DIR/glslang"    
 # like libvpl and AMF above: $SRC_DIR is what scripts/corresponding-source.sh
 # packages, and Implib.so's emitted shim is compiled into a binary we ship, so
 # all three have to be in the source archive and in licenses/.
-fetch_git "$LIBDRM_REPO"  "$LIBDRM_COMMIT"  "$SRC_DIR/libdrm"           "$LIBDRM_TAG"
-fetch_git "$LIBVA_REPO"   "$LIBVA_COMMIT"   "$SRC_DIR/libva"            "$LIBVA_TAG"
-fetch_git "$IMPLIB_REPO"  "$IMPLIB_COMMIT"  "$SRC_DIR/Implib.so"        "$IMPLIB_TAG"
+bg fetch_git "$LIBDRM_REPO"  "$LIBDRM_COMMIT"  "$SRC_DIR/libdrm"           "$LIBDRM_TAG"
+bg fetch_git "$LIBVA_REPO"   "$LIBVA_COMMIT"   "$SRC_DIR/libva"            "$LIBVA_TAG"
+bg fetch_git "$IMPLIB_REPO"  "$IMPLIB_COMMIT"  "$SRC_DIR/Implib.so"        "$IMPLIB_TAG"
 
 # --- TLS stack (Linux only at build time, always fetched for the archive) ---
 # See versions.lock: GnuTLS is the ONLY GPL-compatible TLS backend FFmpeg
@@ -229,9 +243,9 @@ fetch_git "$IMPLIB_REPO"  "$IMPLIB_COMMIT"  "$SRC_DIR/Implib.so"        "$IMPLIB
 # --enable-gpl, :7552-7553 rejects OpenSSL in both directions).
 # Tarballs, not git: gmp is Mercurial upstream, and GnuTLS/Nettle publish
 # release tarballs as the canonical artefact.
-fetch_tarball "$GMP_URL"    "$SRC_DIR/$(dep_tarball GMP)"    "$GMP_SHA256"
-fetch_tarball "$NETTLE_URL" "$SRC_DIR/$(dep_tarball NETTLE)" "$NETTLE_SHA256"
-fetch_tarball "$GNUTLS_URL" "$SRC_DIR/$(dep_tarball GNUTLS)" "$GNUTLS_SHA256"
+bg fetch_tarball "$GMP_URL"    "$SRC_DIR/$(dep_tarball GMP)"    "$GMP_SHA256"
+bg fetch_tarball "$NETTLE_URL" "$SRC_DIR/$(dep_tarball NETTLE)" "$NETTLE_SHA256"
+bg fetch_tarball "$GNUTLS_URL" "$SRC_DIR/$(dep_tarball GNUTLS)" "$GNUTLS_SHA256"
 
 # --- bzip2 / xz / libiconv (Windows + Linux at build time, always fetched) --
 # See versions.lock BZIP2_*/XZ_*/LIBICONV_* for why these are built from
@@ -240,15 +254,25 @@ fetch_tarball "$GNUTLS_URL" "$SRC_DIR/$(dep_tarball GNUTLS)" "$GNUTLS_SHA256"
 # libbz2-1.dll / liblzma-5.dll / libiconv-2.dll; on Linux those packages ship
 # only the shared library, so libavformat.so.62 grows a DT_NEEDED outside the
 # manylinux_2_28 policy set. Both break the nelux wheel.
-fetch_tarball "$BZIP2_URL"    "$SRC_DIR/$(dep_tarball BZIP2)"    "$BZIP2_SHA256"
-fetch_tarball "$XZ_URL"       "$SRC_DIR/$(dep_tarball XZ)"       "$XZ_SHA256"
-fetch_tarball "$LIBICONV_URL" "$SRC_DIR/$(dep_tarball LIBICONV)" "$LIBICONV_SHA256"
+bg fetch_tarball "$BZIP2_URL"    "$SRC_DIR/$(dep_tarball BZIP2)"    "$BZIP2_SHA256"
+bg fetch_tarball "$XZ_URL"       "$SRC_DIR/$(dep_tarball XZ)"       "$XZ_SHA256"
+bg fetch_tarball "$LIBICONV_URL" "$SRC_DIR/$(dep_tarball LIBICONV)" "$LIBICONV_SHA256"
 
 # --- LAME (all platforms) --------------------------------------------------
 # Tarball rather than git because LAME has no git upstream: it is CVS on
 # SourceForge. The SHA256 in versions.lock was verified against the
 # downloaded archive.
-fetch_tarball "$LAME_URL"     "$SRC_DIR/$(dep_tarball LAME)"     "$LAME_SHA256"
+bg fetch_tarball "$LAME_URL"     "$SRC_DIR/$(dep_tarball LAME)"     "$LAME_SHA256"
+
+n=0
+for pid in $FETCH_PIDS; do
+  rc=0; wait "$pid" || rc=$?
+  cat "$FETCH_LOGS/$n" >&2
+  [ "$rc" = 0 ] || die "a fetch failed (exit status: $rc); its log is above"
+  n=$((n + 1))
+done
+rm -rf "$FETCH_LOGS"
+trap - EXIT
 
 # --- completeness guard ----------------------------------------------------
 # Everything above is written out by hand so each pin can carry its own
