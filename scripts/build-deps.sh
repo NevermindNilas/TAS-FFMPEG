@@ -156,6 +156,54 @@ have_stamp() { [ -f "$(stamp "$1")" ] && [ "$(cat "$(stamp "$1")")" = "$2" ]; }
 set_stamp()  { mkdir -p "$PREFIX_DIR"; echo "$2" > "$(stamp "$1")"; }
 
 # ===========================================================================
+# Sharing the work between the jobs of one CI run
+#
+#   DEPS_ONLY   build just these, and pack the result into build/deps-out/
+#   DEPS_SKIP   build everything but these (another job is on them)
+# Both are lists of the names at the end of this file. With neither, which is
+# also how the last pass of a leg runs, everything not yet there is built.
+#
+# An archive in build/deps-in/ is unpacked over $PREFIX_DIR first, stamps
+# included. The stamps know the commit but not the compiler, so an archive also
+# carries toolchain_id, and one from another toolchain is not used: what it
+# holds is then built here. It comes from the same run, hence the same commit
+# of this repository, the same flags and the same absolute $PREFIX_DIR.
+# ===========================================================================
+not_mine() {
+  case " ${DEPS_SKIP:-} " in *" $1 "*) return 0 ;; esac
+  [ -n "${DEPS_ONLY:-}" ] || return 1
+  case " $DEPS_ONLY " in *" $1 "*) return 1 ;; esac
+}
+
+# needs <dep> <dep>... -- a dependency and the ones it is built against must be
+# in the same share. Without this, configure would quietly do without zlib.
+needs() {
+  local d="$1" n; shift
+  for n in "$@"; do
+    [ -f "$(stamp "$n")" ] || die "$d is built against $n, which is not there. Put both in one share (.github/build-matrix.json)."
+  done
+}
+
+toolchain_id() {
+  "${CC:-gcc}" --version | sed -n 1,2p
+  nasm -v 2>/dev/null || true
+  cmake --version | sed -n 1p
+  meson --version
+  if [ "$OS" = windows ]; then pacman -Q | grep '^mingw-w64-'; fi
+}
+
+for _in in "$BUILD_ROOT"/deps-in/*.tar; do
+  [ -f "$_in" ] || continue
+  if [ "$(tar -xOf "$_in" ./.toolchain)" = "$(toolchain_id)" ]; then
+    log "unpacking $(basename "$_in")"
+    tar -C "$PREFIX_DIR" -xf "$_in"
+  else
+    warn "$(basename "$_in") was built with another toolchain; building its contents here"
+  fi
+  rm -f "$_in"
+done
+
+# ===========================================================================
 # zlib -- static, from source. See versions.lock ZLIB_* for why this is not
 # taken from the system.
 # ===========================================================================
@@ -620,6 +668,7 @@ build_libva() {
   # The stamp covers the stub generator too: a new Implib.so commit changes
   # the emitted trampolines, which are compiled into what we ship.
   have_stamp libva "$LIBVA_COMMIT-$IMPLIB_COMMIT" && { log "libva up to date"; return; }
+  needs libva libdrm
   log "building libva $LIBVA_TAG (shared, then stubbed with Implib.so $IMPLIB_TAG)"
   rm -rf "$WORK_DIR/libva"
   meson setup "$WORK_DIR/libva" "$SRC_DIR/libva" \
@@ -667,9 +716,9 @@ patches_id() {  # <dep> <commit>
   done
   echo "$id"
 }
-apply_patches() (  # <dep> <commit>, to the copy in $WORK_DIR/<dep>
+apply_patches() (  # <dep> <commit> [dir], to the copy in $WORK_DIR/<dir or dep>
   # GIT_CEILING_DIRECTORIES and the reverse check: see fetch-sources.sh.
-  cd "$WORK_DIR/$1" || exit 1
+  cd "$WORK_DIR/${3:-$1}" || exit 1
   export GIT_CEILING_DIRECTORIES="$WORK_DIR"
   for p in "$REPO_ROOT/patches/$1"/*.patch; do
     [ -f "$p" ] || continue
@@ -715,37 +764,58 @@ build_x264() {
 # restore_pin_tag puts X265_TAG back as a local tag. Read its comment before
 # changing anything about how sources are fetched.
 # ===========================================================================
-build_x265() {
-  local id; id="$(patches_id x265 "$X265_COMMIT")"
-  have_stamp x265 "$id" && { log "x265 up to date"; return; }
-  log "building x265 $X265_TAG (multilib 8/10/12-bit)"
+#
+# Three builds with one step to merge them, so that they can run in different
+# jobs. The 10- and 12-bit archives are kept in $PREFIX_DIR/x265, which is not
+# on any -L path.
+x265_compile() {  # <dir below $WORK_DIR> <cmake args>...
   # Built from a copy, since it is patched; the source stays as fetched.
-  rm -rf "$WORK_DIR/x265"; cp -r "$SRC_DIR/x265" "$WORK_DIR/x265"
-  apply_patches x265 "$X265_COMMIT"
-  local S="$WORK_DIR/x265/source" B="$WORK_DIR/x265/out"
-  mkdir -p "$B/8" "$B/10" "$B/12"
+  local dir="$1"; shift
+  rm -rf "$WORK_DIR/$dir"; cp -r "$SRC_DIR/x265" "$WORK_DIR/$dir"
+  apply_patches x265 "$X265_COMMIT" "$dir"
   local common="-DCMAKE_BUILD_TYPE=Release -DENABLE_SHARED=OFF -DENABLE_CLI=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON"
   # 2% fewer cycles, same bitstream. -mstackrealign is there for 32-bit
   # callers. Hidden symbols let GCC inline functions that -fPIC alone makes
   # replaceable at load time (ELF only).
   [ "$ARCH" = "x86_64" ] && common="$common -DCC_HAS_STACK_REALIGN=0"
   [ "$OS" = "linux" ] && common="$common -DCMAKE_CXX_VISIBILITY_PRESET=hidden"
-  # 12-bit
-  cmake -S "$S" -B "$B/12" -G Ninja $common -DHIGH_BIT_DEPTH=ON -DMAIN12=ON -DEXPORT_C_API=OFF
-  cmake --build "$B/12" -j "$JOBS"
-  # 10-bit
-  cmake -S "$S" -B "$B/10" -G Ninja $common -DHIGH_BIT_DEPTH=ON -DEXPORT_C_API=OFF
-  cmake --build "$B/10" -j "$JOBS"
-  # 8-bit, linked against the other two
-  cp "$B/10/libx265.a" "$B/8/libx265_main10.a"
-  cp "$B/12/libx265.a" "$B/8/libx265_main12.a"
-  cmake -S "$S" -B "$B/8" -G Ninja $common \
-    -DCMAKE_INSTALL_PREFIX="$PREFIX_DIR" \
-    -DEXTRA_LIB="x265_main10.a;x265_main12.a" -DEXTRA_LINK_FLAGS=-L. \
-    -DLINKED_10BIT=ON -DLINKED_12BIT=ON
-  cmake --build "$B/8" -j "$JOBS"
+  cmake -S "$WORK_DIR/$dir/source" -B "$WORK_DIR/$dir/out" -G Ninja $common "$@"
+  cmake --build "$WORK_DIR/$dir/out" -j "$JOBS"
+}
+x265_part() {  # <10bit|12bit> <cmake args>...
+  local id part="$1"; shift
+  id="$(patches_id x265 "$X265_COMMIT")"
+  have_stamp "x265_$part" "$id" && { log "x265 $part up to date"; return; }
+  log "building x265 $X265_TAG ($part)"
+  x265_compile "x265-$part" -DHIGH_BIT_DEPTH=ON -DEXPORT_C_API=OFF "$@"
+  mkdir -p "$PREFIX_DIR/x265"
+  cp "$WORK_DIR/x265-$part/out/libx265.a" "$PREFIX_DIR/x265/libx265_$part.a"
+  set_stamp "x265_$part" "$id"
+}
+build_x265_12bit() { x265_part 12bit -DMAIN12=ON; }
+build_x265_10bit() { x265_part 10bit; }
+build_x265() {
+  local id; id="$(patches_id x265 "$X265_COMMIT")"
+  have_stamp x265 "$id" && { log "x265 up to date"; return; }
+  local B="$WORK_DIR/x265/out" part
+  if [ "$(cat "$B/.compiled" 2>/dev/null)" != "$id" ]; then
+    log "building x265 $X265_TAG (8bit, for multilib 8/10/12-bit)"
+    x265_compile x265 -DCMAKE_INSTALL_PREFIX="$PREFIX_DIR" \
+      -DEXTRA_LIB="x265_main10.a;x265_main12.a" -DEXTRA_LINK_FLAGS=-L. \
+      -DLINKED_10BIT=ON -DLINKED_12BIT=ON
+    echo "$id" > "$B/.compiled"
+  fi
+  for part in 10bit 12bit; do
+    if ! have_stamp "x265_$part" "$id"; then
+      not_mine "x265_$part" || die "x265: the $part build is missing"
+      log "x265: merged later, the $part build comes from another job"
+      return
+    fi
+  done
+  cp "$PREFIX_DIR/x265/libx265_10bit.a" "$B/libx265_main10.a"
+  cp "$PREFIX_DIR/x265/libx265_12bit.a" "$B/libx265_main12.a"
   # Merge the three static archives into one libx265.a.
-  ( cd "$B/8"
+  ( cd "$B"
     mv libx265.a libx265_main.a
     if [ "$OS" = "macos" ]; then
       # APPLE's libtool (an archive tool), NOT GNU libtool (a build script).
@@ -758,8 +828,8 @@ build_x265() {
     else
       printf 'CREATE libx265.a\nADDLIB libx265_main.a\nADDLIB libx265_main10.a\nADDLIB libx265_main12.a\nSAVE\nEND\n' | ar -M
     fi )
-  cmake --install "$B/8"
-  cp "$B/8/libx265.a" "$PREFIX_DIR/lib/libx265.a"
+  cmake --install "$B"
+  cp "$B/libx265.a" "$PREFIX_DIR/lib/libx265.a"
   # x265's CMake writes `-lstdc++` into x265.pc's Libs.private for a static
   # build. That is correct on Linux, fatal on macOS (Xcode 10 removed the
   # libstdc++ stub, so ld dies with "library 'stdc++' not found" and
@@ -928,6 +998,7 @@ build_ogg() {
 
 build_vorbis() {
   have_stamp vorbis "$VORBIS_COMMIT" && { log "libvorbis up to date"; return; }
+  needs vorbis ogg
   log "building libvorbis $VORBIS_TAG"
   rm -rf "$WORK_DIR/vorbis"
   # vorbis must see OUR static libogg, not a system one: vorbis.pc lists ogg
@@ -1002,6 +1073,7 @@ build_freetype() {
 
 build_harfbuzz() {
   have_stamp harfbuzz "$HARFBUZZ_COMMIT" && { log "harfbuzz up to date"; return; }
+  needs harfbuzz zlib freetype
   log "building harfbuzz $HARFBUZZ_TAG"
   rm -rf "$WORK_DIR/harfbuzz"
   meson setup "$WORK_DIR/harfbuzz" "$SRC_DIR/harfbuzz" \
@@ -1034,6 +1106,7 @@ build_fribidi() {
 
 build_libass() {
   have_stamp libass "$LIBASS_COMMIT" && { log "libass up to date"; return; }
+  needs libass freetype harfbuzz fribidi
   log "building libass $LIBASS_TAG"
   rm -rf "$WORK_DIR/libass"; cp -r "$SRC_DIR/libass" "$WORK_DIR/libass"
   ( cd "$WORK_DIR/libass"
@@ -1171,6 +1244,7 @@ build_gnutls() {
   have_stamp gnutls "$GNUTLS_VERSION-$NETTLE_VERSION-$GMP_VERSION" \
     && { log "GnuTLS stack up to date"; return; }
 
+  needs gnutls zlib
   log "building gmp $GMP_VERSION"
   rm -rf "$WORK_DIR/gmp"; mkdir -p "$WORK_DIR/gmp"
   tar -C "$WORK_DIR/gmp" --strip-components=1 -xf "$SRC_DIR/gmp-$GMP_VERSION.tar.xz"
@@ -1246,38 +1320,17 @@ build_zimg() {
 }
 
 # ---------------------------------------------------------------------------
-build_zlib
-build_bzip2
-build_xz
-build_libiconv
-build_nvcodec
-build_amf
-build_libvpl
-build_vulkan_headers
-build_spirv_headers
-build_glslang
-# libdrm before libva: libva/meson.build:88 requires libdrm >= 2.4.75 and both
-# resolve through $PREFIX_DIR/lib/pkgconfig. Both no-op off linux/x86_64.
-build_libdrm
-build_libva
-build_x264
-build_x265
-build_dav1d
-build_svtav1
-build_aom
-build_vpx
-build_opus
-build_lame
-build_ogg
-build_vorbis
-build_webp
-build_freetype
-build_harfbuzz
-build_fribidi
-build_libass
-build_zimg
-build_vmaf
-build_gnutls
+# In this order: harfbuzz needs zlib and freetype; libass freetype, harfbuzz
+# and fribidi; gnutls zlib; vorbis ogg; x265 its other two builds; and libva
+# needs libdrm (libva/meson.build:88 requires >= 2.4.75). libdrm and libva both
+# no-op off linux/x86_64.
+DEPS="zlib bzip2 xz libiconv nvcodec amf libvpl vulkan_headers spirv_headers
+  glslang libdrm libva x264 x265_12bit x265_10bit x265 dav1d svtav1 aom vpx opus
+  lame ogg vorbis webp freetype harfbuzz fribidi libass zimg vmaf gnutls"
+for d in $DEPS; do
+  if not_mine "$d"; then log "$d: left to another job"; continue; fi
+  "build_$d"
+done
 
 # --- Windows: one pthread, not two -----------------------------------------
 # Round 7 built every dependency AND all of FFmpeg on Windows, then died
@@ -1341,3 +1394,15 @@ if [ "$OS" = windows ]; then
 fi
 
 log "dependencies for $OS/$ARCH are in $PREFIX_DIR"
+
+if [ -n "${DEPS_ONLY:-}" ]; then
+  # A name that built nothing is a typo, or not for this platform.
+  for d in $DEPS_ONLY; do
+    [ -f "$(stamp "$d")" ] || die "DEPS_ONLY names '$d', but nothing was built for it on $OS/$ARCH"
+  done
+  toolchain_id > "$PREFIX_DIR/.toolchain"
+  mkdir -p "$BUILD_ROOT/deps-out"
+  tar -C "$PREFIX_DIR" -cf "$BUILD_ROOT/deps-out/deps.tar" .
+  rm -f "$PREFIX_DIR/.toolchain"
+  log "packed $DEPS_ONLY"
+fi

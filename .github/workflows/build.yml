@@ -94,6 +94,15 @@ jobs:
   # -------------------------------------------------------------------------
   # Emits the build matrix, optionally filtered to one leg.
   #
+  # SHARES: an entry with `deps` is not a leg but a helper of the leg with the
+  #   same name. It builds just those dependencies, on the same kind of runner
+  #   with the same setup steps, and hands them over as an artifact. Meanwhile
+  #   the leg builds every dependency that is in no share (`elsewhere`, added
+  #   below, is the list it leaves out), then picks up the shares. Only win64
+  #   has helpers. Do not add any for macOS: GitHub runs at most 5 macOS jobs at
+  #   a time per account, and a helper that is still queued when its leg needs
+  #   it is worth nothing.
+  #
   # WHY A SEPARATE JOB: the `matrix` context does not exist in a job-level
   # `if:` -- that condition is evaluated BEFORE the matrix expands, and
   # referencing it there is a hard parse error that rejects the whole
@@ -147,10 +156,16 @@ jobs:
         run: |
           t='${{ inputs.targets }}'
           [ -z "$t" ] && t=all
+          jq '. as $all | map(if .deps then . else .name as $n
+                | [$all[] | select(.name == $n and .deps)] as $h
+                | . + (if $h == [] then {} else
+                       {shares: ($h | map(.share | tostring) | join(" ")),
+                        elsewhere: ($h | map(.deps) | join(" "))} end) end)' \
+            .github/build-matrix.json > matrix.json
           if [ "$t" = all ]; then
-            inc=$(jq -c . .github/build-matrix.json)
+            inc=$(jq -c . matrix.json)
           else
-            inc=$(jq -c --arg t "$t" '[.[] | select(.name == $t)]' .github/build-matrix.json)
+            inc=$(jq -c --arg t "$t" '[.[] | select(.name == $t)]' matrix.json)
             [ "$(printf '%s' "$inc" | jq 'length')" -gt 0 ] || {
               echo "::error::targets='$t' matches no leg in .github/build-matrix.json"
               jq -r '.[].name' .github/build-matrix.json >&2
@@ -159,12 +174,17 @@ jobs:
             echo "::notice::building ONLY $t -- this run cannot publish a release"
           fi
           echo "matrix={\"include\":$inc}" >> "$GITHUB_OUTPUT"
-          echo "selected legs: $(printf '%s' "$inc" | jq -r '[.[].name] | join(\", \")')"
+          echo "selected legs: $(printf '%s' "$inc" | jq -r '[.[].name] | unique | join(\", \")')"
 
   # -------------------------------------------------------------------------
   build:
+    # scripts/collect-deps.sh finds the helper jobs by this name.
+    name: build (${{ matrix.name }}${{ matrix.deps && format(', deps {0}', matrix.share) || '' }})
     needs: [validate, setup]
     if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      actions: read # collect-deps.sh asks for the state of the helper jobs
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
@@ -193,6 +213,8 @@ jobs:
       # artefacts would mean trusting a stamp file (build-deps.sh:52-55) that
       # keys on the dependency's commit alone and knows nothing about the
       # compiler, the flags or a half-finished build from a cancelled job.
+      # (The helpers' archives are not a cache: they are made in this very run,
+      # after a complete build, and checked for the toolchain.)
       - name: Cache pinned sources
         uses: actions/cache@v4
         with:
@@ -250,8 +272,24 @@ jobs:
             mingw-w64-x86_64-meson
             mingw-w64-x86_64-pkgconf
 
+      - name: Build this job's share of the dependencies (Windows)
+        if: matrix.name == 'win64' && (matrix.deps || matrix.elsewhere)
+        shell: msys2 {0}
+        env:
+          TARGET_ARCH: ${{ matrix.target_arch }}
+          DEPS_ONLY: ${{ matrix.deps }}
+          DEPS_SKIP: ${{ matrix.elsewhere }}
+        run: ./scripts/fetch-sources.sh && ./scripts/build-deps.sh
+
+      - name: Collect the other shares (Windows)
+        if: matrix.name == 'win64' && matrix.elsewhere
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/collect-deps.sh ${{ matrix.name }} ${{ matrix.shares }}
+
       - name: Build (Windows)
-        if: matrix.name == 'win64'
+        if: matrix.name == 'win64' && !matrix.deps
         shell: msys2 {0}
         env:
           TARGET_ARCH: ${{ matrix.target_arch }}
@@ -402,7 +440,19 @@ jobs:
         run: ./scripts/build.sh
 
       # --- Artefacts -----------------------------------------------------
+      - name: Hand over this share
+        if: matrix.deps
+        uses: actions/upload-artifact@v4
+        with:
+          name: deps-${{ matrix.name }}-${{ matrix.share }}
+          path: build/deps-out/deps.tar
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 1
+          overwrite: true
+
       - uses: actions/upload-artifact@v4
+        if: ${{ !matrix.deps }}
         with:
           name: dist-${{ matrix.name }}
           path: |
