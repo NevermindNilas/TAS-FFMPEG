@@ -125,6 +125,9 @@ jobs:
   #     too, because both consumers must stop expecting a macos-x86_64
   #     archive rather than silently fetching a stale one.
   #
+  #   macos-x86_64 is built on macos-15 too (`on_arm64`, see the build job);
+  #     only its verify job needs the -intel label.
+  #
   #   Both macOS legs and win64 are NATIVE builds, not cross-compiles.
   #     scripts/build-ffmpeg.sh has a cross-compile branch but
   #     scripts/build-deps.sh implements none (no -DCMAKE_OSX_ARCHITECTURES,

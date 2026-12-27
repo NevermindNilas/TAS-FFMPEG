@@ -670,7 +670,7 @@ Every number there is **ESTIMATED** — nothing has been compiled.
 |---|---|---|
 | **nelux writes only 5 containers.** `inferContainerFormat()` (`Encoder.cpp:1509-1524`) maps mp4/mkv/mov/webm/avi and **silently falls back to mp4** for anything else, including `.gif`, `.png` and `.nut`. | Not a build gap — every one of those muxers is present and asserted. It is a nelux behaviour worth knowing: `scripts/bench_end_to_end.py:75` writes `*.nut` with `codec="rawvideo"`, which resolves to the **mp4** muxer and then fails codec/container validation. | nelux. |
 | **`--custom_encoder` is unbounded by construction.** | Some flag combinations will name a component we did not build. See [The `--custom_encoder` caveat](#custom-encoder) — this can never be closed by static analysis, only made unlikely. | neither; inherent. |
-| **macOS x86_64 has a hard end date: August 2027.** `macos-13` was retired on 2025-12-04 and this repo now builds the Intel leg on `macos-15-intel`. GitHub has stated the `-intel` labels are the **last** x86_64 images and that x86_64 will not be supported on Actions after August 2027 (`actions/runner-images#13045`). | When that date arrives, `macos-x86_64` must either cross-compile from arm64 (**not implemented** — `scripts/build-ffmpeg.sh` has a cross branch but `scripts/build-deps.sh` has no `-DCMAKE_OSX_ARCHITECTURES` and no meson cross files, so deps would be built for the host) or be dropped. `scripts/emit-consumer-pin.sh` already tells consumers to treat a missing platform block as a hard error rather than falling back to an older release. | this repo, before Aug 2027. |
+| **macOS x86_64 has a hard end date: August 2027.** `macos-13` was retired on 2025-12-04 and this repo needs `macos-15-intel` to verify the Intel archive, which is built on `macos-15` (Apple Silicon, probe programs under Rosetta 2). GitHub has stated the `-intel` labels are the **last** x86_64 images and that x86_64 will not be supported on Actions after August 2027 (`actions/runner-images#13045`). | When that date arrives, the `verify-macos-x86_64` job loses its runner and blocks every release, until someone decides whether the check under Rosetta 2 in the build is enough or the target is dropped. `scripts/emit-consumer-pin.sh` already tells consumers to treat a missing platform block as a hard error rather than falling back to an older release. | this repo, before Aug 2027. |
 | **Runner labels rot.** A retired macOS label is a **hard job-initialisation failure**, not a fallback, and `fail-fast: false` means the rest of the matrix would still publish a release quietly missing a platform. `macos-14` is already deprecated (fully unsupported 2026-11-02). | Check `runs-on:` against `actions/runner-images` before each release. | this repo, ongoing. |
 
 ---
@@ -799,9 +799,9 @@ Treat the first CI run as the real review.
    backstopped by the import allowlist, but none has been executed.
 9. **The glibc ≤ 2.28 assertion passing** inside manylinux_2_28 with SVT-AV1
    and libaom, which use newer pthread/atomic APIs.
-10. **macOS cross-arch.** `macos-15` and `macos-15-intel` runners are used
-    natively to avoid cross-compiling, but SVT-AV1/libaom/x265 arm64 assembly
-    under `MACOSX_DEPLOYMENT_TARGET=11.0` is unconfirmed.
+10. **macOS cross-arch.** Both legs are built on `macos-15` without
+    cross-compiling (x86_64 through Rosetta 2, see `build.yml`), but
+    SVT-AV1/libaom/x265 arm64 assembly under `MACOSX_DEPLOYMENT_TARGET=11.0` is unconfirmed.
 11. **`--install-name-dir=@rpath` + `@loader_path/../lib`** producing
     relocatable dylibs that both a wheel and a CLI can use.
 12. **`--disable-autodetect` not over-disabling something.** It is a blunt
