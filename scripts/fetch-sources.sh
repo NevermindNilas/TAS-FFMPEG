@@ -170,10 +170,12 @@ log "SONAME majors match versions.lock"
 # alone (its repository carries sample binaries) takes as long as all the
 # others together. Each fetch verifies its own hash or commit exactly as
 # before. Each log is printed in one piece, in the order below, and the first
-# fetch that failed stops the script.
+# fetch that failed stops the script. The ones still running then are left to
+# finish, not killed: a checkout killed between its commit and its submodules
+# would pass as complete in the next run.
 FETCH_LOGS="$(mktemp -d)"
 FETCH_PIDS=""
-trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$FETCH_LOGS"' EXIT
+trap 'wait; rm -rf "$FETCH_LOGS"' EXIT
 bg() {
   local n; n="$(echo $FETCH_PIDS | wc -w | tr -d ' ')"
   while [ "$(jobs -rp | wc -l)" -ge 8 ]; do sleep 0.2; done
