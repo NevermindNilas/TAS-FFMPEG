@@ -221,6 +221,7 @@ scripts/
   fetch-sources.sh             fetch + SHA256/PGP/commit verification
   validate-flags.sh            check every flag AND component name vs the real source
   build-deps.sh                build all deps static into build/deps
+  collect-deps.sh              CI: fetch the deps that the helper jobs of a leg built
   build-ffmpeg.sh              configure + make + install
   verify-output.sh             post-build assertions (see below)
   make-manifest.sh             emit manifest.json
