@@ -814,7 +814,9 @@ build_x265() {
   done
   cp "$PREFIX_DIR/x265/libx265_10bit.a" "$B/libx265_main10.a"
   cp "$PREFIX_DIR/x265/libx265_12bit.a" "$B/libx265_main12.a"
-  # Merge the three static archives into one libx265.a.
+  # Merge the three static archives into one libx265.a. This replaces the 8-bit
+  # one, so a run that stops from here on has to compile it again.
+  rm -f "$B/.compiled"
   ( cd "$B"
     mv libx265.a libx265_main.a
     if [ "$OS" = "macos" ]; then

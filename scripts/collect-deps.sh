@@ -30,12 +30,13 @@ fetch_share() {  # <artifact>
 for share in "$@"; do
   art="deps-$LEG-$share" errors=0
   while ! fetch_share "$art"; do
+    # On an HTTP error gh prints the body of the answer, so do not keep it.
     state="$(gh api "$API/jobs?per_page=100" \
-      --jq ".jobs[] | select(.name == \"build ($LEG, deps $share)\") | .status" || echo unknown)"
+      --jq ".jobs[] | select(.name == \"build ($LEG, deps $share)\") | .status")" || state=unknown
     case "$state" in
       in_progress) sleep 10 ;;
       unknown) errors=$((errors + 1))
-               [ "$errors" -lt 30 ] || die "the GitHub API does not answer"
+               [ "$errors" -lt 30 ] || { warn "$art: the GitHub API does not answer; building its share here"; break; }
                sleep 10 ;;
       *) # It may have ended between the two calls.
          sleep 5
